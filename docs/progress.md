@@ -33,15 +33,17 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Quiet history while healthy
 - [x] CLI: `init`, `start`, `status`, `health`, `inventory`, `incidents`, `incident`, `history`, `config validate`, `doctor`, `version`, with JSON output
 - [x] Non-root Docker runtime and Linux test stage
-- [ ] Measure idle memory and CPU against the PRD targets
+- [x] Measure idle memory and CPU against the PRD targets (VM, 1 vCPU: 0.39% CPU, 7.5 MiB RSS at the default 30s interval; 24-hour run still pending)
 
 ## 3. Operational discovery and evidence (milestone 2)
 
-- [ ] systemd services: discovery, failures, restarts
+- [x] systemd services: discovery, failures, restarts (validated on the Ubuntu 24.04 VM)
 - [ ] Docker containers through a read-only proxy: health, exit codes, logs
 - [ ] Listening ports, interfaces, network, and DNS checks
-- [ ] journald, kernel, and application logs with persisted cursors and rotation handling
-- [ ] Error grouping, error-frequency detection, and redaction
+- [x] journald logs with persisted cursors, invalid-cursor recovery, and bounded backlog
+- [ ] Kernel events and application log files with rotation handling
+- [x] Error grouping and best-effort redaction of retained journal messages
+- [ ] Error-frequency detection
 - [ ] External dependencies: configured, inferred, status pages, connectivity checks
 - [ ] Correlate related symptoms into one incident
 

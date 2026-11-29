@@ -1,6 +1,7 @@
 use crate::{
     collect::{Inventory, Sample},
     config::{Config, duration},
+    operational::{JournalBatch, JournalEntry, JournalPosition},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -78,12 +79,22 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     Ok(file)
 }
 
-pub fn monitoring_lock(path: &Path) -> Result<File> {
+pub struct MonitoringLock(File);
+
+impl Drop for MonitoringLock {
+    fn drop(&mut self) {
+        // Release explicitly: a concurrent spawn can briefly inherit the open
+        // descriptor before exec closes it, delaying close-only lock release.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn monitoring_lock(path: &Path) -> Result<MonitoringLock> {
     secure_directory(path, true)?;
     let file = private_file(&path.join("casper.lock"), true)?;
     file.try_lock()
         .context("another Casper monitor is already running for this state directory")?;
-    Ok(file)
+    Ok(MonitoringLock(file))
 }
 
 impl Store {
@@ -94,7 +105,7 @@ impl Store {
         let conn = Connection::open(db)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             bail!("database schema is newer than this Casper version");
         }
         conn.execute_batch("
@@ -118,7 +129,18 @@ impl Store {
               id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, event TEXT NOT NULL,
               incident_id TEXT, details TEXT NOT NULL
             );
-            PRAGMA user_version=1;
+            CREATE TABLE IF NOT EXISTS service_state (
+              unit TEXT PRIMARY KEY, boot_id TEXT NOT NULL, restarts INTEGER NOT NULL, last_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS journal_position (
+              id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT NOT NULL, timestamp_us INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS journal_entries (
+              id INTEGER PRIMARY KEY, cursor TEXT NOT NULL UNIQUE, timestamp_us INTEGER NOT NULL,
+              priority INTEGER, unit TEXT, message TEXT NOT NULL, error_group TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS journal_time ON journal_entries(timestamp_us);
+            PRAGMA user_version=2;
         ")?;
         Ok(Self { conn })
     }
@@ -260,6 +282,68 @@ impl Store {
                 transitions.push(format!("incident.resolved {id} ({metric})"));
             }
         }
+        if let Some(services) = &sample.services {
+            let prior_units: Vec<String> = tx
+                .prepare("SELECT unit FROM service_state")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for unit in prior_units {
+                if !services.iter().any(|s| s.unit == unit) {
+                    tx.execute("DELETE FROM service_state WHERE unit=?1", [&unit])?;
+                }
+            }
+            let prior_signals: Vec<String> = tx
+                .prepare("SELECT metric FROM signals WHERE metric LIKE 'service:%'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for key in prior_signals {
+                if !services
+                    .iter()
+                    .any(|s| key == format!("service:{}", s.unit))
+                {
+                    tx.execute("DELETE FROM signals WHERE metric=?1", [&key])?;
+                }
+            }
+            for service in services {
+                let key = format!("service:{}", service.unit);
+                if let Some(boot_id) = &sample.boot_id
+                    && let Some(restarts) = service.restarts
+                {
+                    let prior: Option<(String, u32, i64)> = tx
+                        .query_row(
+                            "SELECT boot_id,restarts,last_at FROM service_state WHERE unit=?1",
+                            [&service.unit],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    if prior
+                        .as_ref()
+                        .is_none_or(|(_, _, last)| sample.timestamp > *last)
+                    {
+                        if let Some((old_boot, old_restarts, _)) = prior
+                            && old_boot == *boot_id
+                            && restarts > old_restarts
+                        {
+                            tx.execute("INSERT INTO activity(timestamp,event,details) VALUES(?1,'service.restarted',?2)",
+                                params![sample.timestamp, serde_json::json!({"unit":service.unit,"automatic_restarts":restarts-old_restarts,"total_automatic_restarts":restarts}).to_string()])?;
+                        }
+                        tx.execute("INSERT INTO service_state VALUES(?1,?2,?3,?4) ON CONFLICT(unit) DO UPDATE SET boot_id=excluded.boot_id,restarts=excluded.restarts,last_at=excluded.last_at",
+                            params![service.unit,boot_id,restarts,sample.timestamp])?;
+                    }
+                }
+                observe_service(
+                    &tx,
+                    &key,
+                    service,
+                    sample.timestamp,
+                    config,
+                    &mut transitions,
+                )?;
+            }
+        } else {
+            // A collection gap breaks consecutive evidence, never proves recovery.
+            tx.execute("DELETE FROM signals WHERE metric LIKE 'service:%'", [])?;
+        }
         tx.execute(
             "DELETE FROM samples WHERE timestamp < ?1",
             [sample.timestamp.saturating_sub(retention)],
@@ -269,13 +353,93 @@ impl Store {
         Ok(transitions)
     }
 
+    pub fn journal_position(&self) -> Result<Option<JournalPosition>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cursor,timestamp_us FROM journal_position WHERE id=1",
+                [],
+                |r| {
+                    Ok(JournalPosition {
+                        cursor: r.get(0)?,
+                        timestamp_us: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn record_journal(
+        &mut self,
+        batch: &JournalBatch,
+        timestamp: i64,
+        config: &Config,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for entry in &batch.entries {
+            tx.execute("INSERT OR IGNORE INTO journal_entries(cursor,timestamp_us,priority,unit,message,error_group) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![entry.cursor,entry.timestamp_us,entry.priority,entry.unit,entry.message,entry.group])?;
+        }
+        if let Some(position) = &batch.position {
+            tx.execute("INSERT INTO journal_position VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,timestamp_us=excluded.timestamp_us",
+                params![position.cursor,position.timestamp_us])?;
+        }
+        if batch.cursor_reset {
+            tx.execute("INSERT INTO activity(timestamp,event,details) VALUES(?1,'journal.cursor_reset',?2)",
+                params![timestamp, serde_json::json!({"reason":"cursor unavailable; replay from last timestamp","possible_gap":true}).to_string()])?;
+        }
+        let retention = duration(&config.storage.diagnostic_retention)?.as_secs() as i64;
+        tx.execute(
+            "DELETE FROM journal_entries WHERE timestamp_us < ?1",
+            [timestamp
+                .saturating_sub(retention)
+                .saturating_mul(1_000_000)],
+        )?;
+        tx.execute("DELETE FROM journal_entries WHERE id NOT IN (SELECT id FROM journal_entries ORDER BY timestamp_us DESC,id DESC LIMIT ?1)", [config.journal.max_entries as i64])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn logs(&self, limit: usize, errors_only: bool) -> Result<Vec<JournalEntry>> {
+        let mut statement = self.conn.prepare("SELECT cursor,timestamp_us,priority,unit,message,error_group FROM journal_entries WHERE (?1=0 OR priority<=3) ORDER BY timestamp_us DESC,id DESC LIMIT ?2")?;
+        Ok(statement
+            .query_map(params![errors_only, limit as i64], |r| {
+                Ok(JournalEntry {
+                    cursor: r.get(0)?,
+                    timestamp_us: r.get(1)?,
+                    priority: r.get(2)?,
+                    unit: r.get(3)?,
+                    message: r.get(4)?,
+                    group: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn error_groups(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let mut statement = self.conn.prepare("SELECT error_group,count(*),min(timestamp_us),max(timestamp_us) FROM journal_entries WHERE priority<=3 GROUP BY error_group ORDER BY count(*) DESC,error_group LIMIT ?1")?;
+        Ok(statement
+            .query_map([limit as i64], |r| {
+                Ok(serde_json::json!({
+                    "group":r.get::<_,String>(0)?, "count":r.get::<_,i64>(1)?,
+                    "first_seen_us":r.get::<_,i64>(2)?, "last_seen_us":r.get::<_,i64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn inventory(&self) -> Result<Option<Inventory>> {
         let data: Option<String> = self
             .conn
             .query_row("SELECT data FROM inventory WHERE id=1", [], |r| r.get(0))
             .optional()?;
-        data.map(|s| serde_json::from_str(&s).map_err(Into::into))
-            .transpose()
+        let mut inventory: Option<Inventory> = data
+            .map(|s| serde_json::from_str(&s).map_err(anyhow::Error::from))
+            .transpose()?;
+        if let Some(inventory) = &mut inventory {
+            inventory.services = self.latest()?.and_then(|s| s.services);
+        }
+        Ok(inventory)
     }
     pub fn latest(&self) -> Result<Option<Sample>> {
         let data: Option<String> = self
@@ -338,6 +502,93 @@ impl Store {
     }
 }
 
+fn observe_service(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    service: &crate::operational::Service,
+    timestamp: i64,
+    config: &Config,
+    transitions: &mut Vec<String>,
+) -> Result<()> {
+    let interval = duration(&config.monitoring.interval)?.as_secs() as i64;
+    let policy = format!(
+        "service:{}:{}:{interval}",
+        config.monitoring.sustained_samples, config.monitoring.recovery_samples
+    );
+    let prior: Option<(u32, u32, i64, String)> = tx
+        .query_row(
+            "SELECT failures,healthy,last_at,policy FROM signals WHERE metric=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if prior.as_ref().is_some_and(|(_, _, last, p)| {
+        timestamp <= *last || (timestamp - *last < interval && p == &policy)
+    }) {
+        return Ok(());
+    }
+    let (failures, healthy) = match prior {
+        Some((f, h, last, p)) if timestamp - last <= 2 * interval && p == policy => (f, h),
+        _ => (0, 0),
+    };
+    let (failures, healthy) = match service.failed() {
+        Some(true) => (failures.saturating_add(1), 0),
+        Some(false) => (0, healthy.saturating_add(1)),
+        None => (0, 0),
+    };
+    tx.execute("INSERT INTO signals VALUES(?1,?2,?3,?4,?5) ON CONFLICT(metric) DO UPDATE SET failures=excluded.failures,healthy=excluded.healthy,last_at=excluded.last_at,policy=excluded.policy",
+        params![key,failures,healthy,timestamp,policy])?;
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id,status FROM incidents WHERE metric=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let evidence = serde_json::json!({"source":"systemd","service":service,"observed_at":timestamp,"consecutive_failures":failures,"consecutive_healthy":healthy});
+    let evidence = evidence.to_string();
+    let summary = format!("Sustained systemd failure: {}", service.unit);
+    let transition = if failures >= config.monitoring.sustained_samples {
+        match existing {
+            None => {
+                let id = format!("inc_{}", Uuid::new_v4().simple());
+                tx.execute("INSERT INTO incidents VALUES(?1,?2,'high','awaiting_recovery',?3,?4,?4,NULL,0,?5)",params![id,key,summary,timestamp,evidence])?;
+                Some((id, "incident.detected"))
+            }
+            Some((id, status)) if status == "resolved" => {
+                tx.execute("UPDATE incidents SET status='awaiting_recovery',updated_at=?1,resolved_at=NULL,reopen_count=reopen_count+1,evidence=?2 WHERE id=?3",params![timestamp,evidence,id])?;
+                Some((id, "incident.reopened"))
+            }
+            Some((id, _)) => {
+                tx.execute(
+                    "UPDATE incidents SET updated_at=?1,evidence=?2 WHERE id=?3",
+                    params![timestamp, evidence, id],
+                )?;
+                None
+            }
+        }
+    } else if healthy >= config.monitoring.recovery_samples {
+        if let Some((id, status)) = existing
+            && status != "resolved"
+        {
+            tx.execute("UPDATE incidents SET status='resolved',updated_at=?1,resolved_at=?1,evidence=?2 WHERE id=?3",params![timestamp,evidence,id])?;
+            Some((id, "incident.resolved"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((id, event)) = transition {
+        tx.execute(
+            "INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,?2,?3,?4)",
+            params![timestamp, event, id, evidence],
+        )?;
+        transitions.push(format!("{event} {id} ({key})"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,12 +600,128 @@ mod tests {
                 .map(|v| [("memory".into(), v)].into())
                 .unwrap_or_default(),
             warnings: vec![],
+            services: None,
+            boot_id: None,
         }
     }
     fn setup() -> (tempfile::TempDir, Store, Config) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state")).unwrap();
         (dir, store, Config::default())
+    }
+    fn service_sample(timestamp: i64, failed: bool, restarts: u32) -> Sample {
+        let mut sample = sample(timestamp, Some(20.0));
+        sample.boot_id = Some("boot1".into());
+        sample.services = Some(vec![crate::operational::Service {
+            unit: "test.service".into(),
+            load: "loaded".into(),
+            active: if failed { "failed" } else { "active" }.into(),
+            sub: if failed { "failed" } else { "running" }.into(),
+            result: Some(if failed { "exit-code" } else { "success" }.into()),
+            restarts: Some(restarts),
+            exit_status: Some(i32::from(failed)),
+            main_pid: Some(0),
+            unit_file_state: Some("static".into()),
+        }]);
+        sample
+    }
+    #[test]
+    fn service_lifecycle_restarts_boot_change_and_collection_gaps() {
+        let (dir, mut s, c) = setup();
+        s.record(&service_sample(30, true, 3), &c).unwrap();
+        assert!(
+            s.record(&service_sample(31, true, 3), &c)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.record(&service_sample(60, true, 4), &c).unwrap().len(), 1);
+        let id = s.incidents(None).unwrap()[0].id.clone();
+        drop(s);
+        let mut s = Store::open(&dir.path().join("state")).unwrap();
+        s.record(&service_sample(90, true, 4), &c).unwrap();
+        assert_eq!(s.incidents(None).unwrap().len(), 1);
+        s.record(&service_sample(120, false, 4), &c).unwrap();
+        s.record(&sample(150, Some(20.0)), &c).unwrap();
+        s.record(&service_sample(180, false, 4), &c).unwrap();
+        assert_eq!(s.incidents(None).unwrap()[0].status, "awaiting_recovery");
+        s.record(&service_sample(210, false, 4), &c).unwrap();
+        assert_eq!(s.incidents(None).unwrap()[0].status, "resolved");
+        s.record(&service_sample(240, true, 5), &c).unwrap();
+        s.record(&service_sample(270, true, 5), &c).unwrap();
+        assert_eq!(s.incidents(None).unwrap()[0].id, id);
+        assert_eq!(s.incidents(None).unwrap()[0].reopen_count, 1);
+        let mut next_boot = service_sample(300, true, 10);
+        next_boot.boot_id = Some("boot2".into());
+        s.record(&next_boot, &c).unwrap();
+        let restarts: Vec<_> = s
+            .activity(100)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.event == "service.restarted")
+            .collect();
+        assert_eq!(restarts.len(), 2);
+        assert_eq!(restarts[0].details["automatic_restarts"], 1);
+        let mut absent = service_sample(330, false, 0);
+        absent.services = Some(vec![]);
+        s.record(&absent, &c).unwrap();
+        s.record(&service_sample(360, false, 0), &c).unwrap();
+        assert_eq!(s.incidents(None).unwrap()[0].status, "awaiting_recovery");
+    }
+    #[test]
+    fn journal_resume_dedup_redaction_groups_and_retention() {
+        let (dir, mut s, mut c) = setup();
+        c.journal.max_entries = 2;
+        c.storage.diagnostic_retention = "60s".into();
+        let text: String = (1..=3).map(|i| format!("{}\n",serde_json::json!({
+            "__CURSOR":format!("cursor{i}"),"__REALTIME_TIMESTAMP":format!("{}",i*30_000_000),
+            "PRIORITY":if i==1 {"6"} else {"3"},"MESSAGE":format!("worker {i} failed password=testing123"),
+            "_SYSTEMD_UNIT":"test.service"
+        }))).collect();
+        let batch = crate::operational::parse_journal(text.as_bytes(), 10, false).unwrap();
+        s.record_journal(&batch, 90, &c).unwrap();
+        s.record_journal(&batch, 90, &c).unwrap();
+        assert_eq!(s.logs(100, false).unwrap().len(), 2);
+        assert_eq!(s.logs(100, true).unwrap().len(), 2);
+        assert!(
+            !s.logs(100, false).unwrap()[0]
+                .message
+                .contains("testing123")
+        );
+        assert_eq!(s.error_groups(10).unwrap()[0]["count"], 2);
+        drop(s);
+        let mut s = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(s.journal_position().unwrap().unwrap().cursor, "cursor3");
+        let mut empty = crate::operational::parse_journal(b"", 10, false).unwrap();
+        empty.cursor_reset = true;
+        s.record_journal(&empty, 151, &c).unwrap();
+        assert!(s.logs(100, false).unwrap().is_empty());
+        assert_eq!(s.journal_position().unwrap().unwrap().cursor, "cursor3");
+        assert_eq!(s.activity(100).unwrap()[0].event, "journal.cursor_reset");
+    }
+    #[test]
+    fn schema_one_migrates_without_losing_incidents_or_old_samples() {
+        let (dir, mut s, c) = setup();
+        s.record(&sample(30, Some(95.0)), &c).unwrap();
+        s.record(&sample(60, Some(95.0)), &c).unwrap();
+        let id = s.incidents(None).unwrap()[0].id.clone();
+        s.conn.execute_batch("DROP TABLE service_state; DROP TABLE journal_position; DROP TABLE journal_entries; PRAGMA user_version=1;").unwrap();
+        s.conn
+            .execute(
+                "UPDATE samples SET data=?1 WHERE timestamp=60",
+                [r#"{"timestamp":60,"metrics":{"memory":95},"warnings":[]}"#],
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(s.incidents(None).unwrap()[0].id, id);
+        assert!(s.latest().unwrap().unwrap().services.is_none());
+        assert!(s.journal_position().unwrap().is_none());
+        assert_eq!(
+            s.conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
     }
     #[test]
     fn sustained_dedup_verification_reopen_and_restart() {

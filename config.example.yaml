@@ -10,6 +10,15 @@ monitoring:
     memory: 90
     disk: 85
     inodes: 85
+# Disable explicitly in containers without host systemd/journal access.
+services:
+  enabled: true
+  max_units: 256
+journal:
+  enabled: true
+  initial_lookback: 5m
+  max_entries_per_poll: 500
+  max_entries: 10000
 storage:
   path: /var/lib/casper
   diagnostic_retention: 72h

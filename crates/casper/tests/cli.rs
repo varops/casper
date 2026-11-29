@@ -19,7 +19,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn config(dir: &Path, memory: u8) {
-    fs::write(dir.join("config.yaml"),format!("monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: {memory}\n    disk: 100\n    inodes: 100\nstorage:\n  max_samples: 3\n")).unwrap();
+    fs::write(dir.join("config.yaml"),format!("monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: {memory}\n    disk: 100\n    inodes: 100\nstorage:\n  max_samples: 3\nservices:\n  enabled: false\njournal:\n  enabled: false\n")).unwrap();
 }
 
 #[test]
@@ -115,4 +115,108 @@ fn real_cli_detects_restores_verifies_reopens_and_keeps_quiet_when_healthy() {
             .unwrap(),
         3
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn operational_cli_backlog_cursor_reset_redaction_and_missing_coverage() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(dir.path().join("config.yaml"), "monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: 100\n    disk: 100\n    inodes: 100\njournal:\n  max_entries_per_poll: 1\n").unwrap();
+    let write_script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write_script(
+        "systemctl",
+        r#"case "$1" in
+list-units) printf '%s\n' '[{"unit":"test.service","load":"loaded","active":"failed","sub":"failed"}]';;
+show) printf '%s\n' 'Id=test.service' 'LoadState=loaded' 'ActiveState=failed' 'SubState=failed' 'Result=exit-code' 'NRestarts=0' 'ExecMainStatus=1' 'MainPID=0' 'UnitFileState=static';;
+*) exit 1;;
+esac"#,
+    );
+    let timestamp = chrono::Utc::now().timestamp() * 1_000_000;
+    let first = serde_json::json!({"__CURSOR":"fixture1","__REALTIME_TIMESTAMP":timestamp.to_string(),"PRIORITY":"3","_SYSTEMD_UNIT":"test.service","MESSAGE":"worker 123 failed password=testcredential123"}).to_string();
+    let second = serde_json::json!({"__CURSOR":"fixture2","__REALTIME_TIMESTAMP":(timestamp+1).to_string(),"PRIORITY":"3","_SYSTEMD_UNIT":"test.service","MESSAGE":"worker 456 failed password=testcredential456"}).to_string();
+    write_script(
+        "journalctl",
+        &format!(
+            r#"case "$*" in
+*--after-cursor=fixture2*) exit 0;;
+*--after-cursor=fixture1*) printf '%s\n' '{second}';;
+*--after-cursor=invalid*) printf '%s\n' 'Failed to seek to cursor: Invalid argument' >&2; exit 0;;
+*) printf '%s\n' '{first}' '{second}';;
+esac"#
+        ),
+    );
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_casper"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .arg("--config")
+            .arg(dir.path().join("config.yaml"))
+            .arg("--state")
+            .arg(dir.path().join("state"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = execute(&["start", "--iterations", "3"]);
+    assert!(started.status.success(), "{started:?}");
+    let inventory: Value = serde_json::from_slice(&execute(&["inventory"]).stdout).unwrap();
+    assert_eq!(inventory["services"][0]["unit"], "test.service");
+    let logs: Vec<Value> = serde_json::from_slice(&execute(&["logs", "--errors"]).stdout).unwrap();
+    assert_eq!(logs.len(), 2);
+    assert!(
+        logs.iter()
+            .all(|v| !v["message"].as_str().unwrap().contains("testcredential"))
+    );
+    let groups: Vec<Value> =
+        serde_json::from_slice(&execute(&["logs", "--groups"]).stdout).unwrap();
+    assert_eq!(groups[0]["count"], 2);
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0]["metric"], "service:test.service");
+    let conn = rusqlite::Connection::open(dir.path().join("state/casper.db")).unwrap();
+    conn.execute("UPDATE journal_position SET cursor='invalid'", [])
+        .unwrap();
+    assert!(execute(&["start", "--iterations", "2"]).status.success());
+    assert_eq!(
+        conn.query_row("SELECT cursor FROM journal_position", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "fixture2"
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM journal_entries", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM activity WHERE event='journal.cursor_reset'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    write_script("systemctl", "exit 1");
+    write_script(
+        "journalctl",
+        "printf '%s\\n' 'permission denied' >&2; exit 1",
+    );
+    assert!(execute(&["start", "--iterations", "2"]).status.success());
+    let status: Value = serde_json::from_slice(&execute(&["status"]).stdout).unwrap();
+    assert_eq!(status["healthy"], false);
+    assert!(status["sample"]["services"].is_null());
+    assert_eq!(status["sample"]["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(status["active_incidents"], 1);
 }

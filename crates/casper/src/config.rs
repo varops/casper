@@ -12,7 +12,45 @@ use std::{
 pub struct Config {
     pub monitoring: Monitoring,
     pub storage: Storage,
+    pub services: Services,
+    pub journal: Journal,
     pub ai: Option<Ai>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Services {
+    pub enabled: bool,
+    pub max_units: usize,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_units: 256,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Journal {
+    pub enabled: bool,
+    pub max_entries_per_poll: usize,
+    pub max_entries: usize,
+    pub initial_lookback: String,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries_per_poll: 500,
+            max_entries: 10000,
+            initial_lookback: "5m".into(),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -187,6 +225,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !(1..=4096).contains(&self.services.max_units)
+            || !(1..=5000).contains(&self.journal.max_entries_per_poll)
+            || !(1..=1_000_000).contains(&self.journal.max_entries)
+        {
+            bail!("invalid service or journal collection limits");
+        }
+        if duration(&self.journal.initial_lookback)? > Duration::from_secs(86400) {
+            bail!("journal initial lookback exceeds one day");
+        }
         let interval = duration(&self.monitoring.interval)?;
         if interval > Duration::from_secs(86400) {
             bail!("monitoring interval exceeds one day");

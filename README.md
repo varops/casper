@@ -6,9 +6,9 @@ Casper is a standalone resident SRE agent for Linux. Monitoring is deterministic
 AI investigates significant events. Healthy operation is quiet.
 
 This repository is under active development, not a production-ready release.
-The first milestone is discovery → monitoring → persisted incidents → CLI.
-AI investigation, log ingestion, Docker/service monitoring, communication, and
-interactive execution follow in separate milestones.
+The monitoring foundation includes persisted incidents, systemd service checks,
+bounded journal ingestion, and a CLI. AI investigation, Docker/network checks,
+communication, and interactive execution remain in progress.
 
 ## Safety model
 
@@ -35,6 +35,8 @@ Native runtime targets are Linux ARM64 and x86-64. Docker tests use the engine's
 architecture. Containers cannot validate host systemd, host disappearance, or
 the host's full resource view. See [the implementation plan](docs/implementation-plan.md).
 The native `start` command requires Linux; other CLI and unit checks run on macOS.
+See [operational collectors](docs/operational-collectors.md) for journal access,
+collection limits, redaction caveats, and the disposable-VM validation harness.
 
 ## Requirements and provenance
 

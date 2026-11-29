@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use casper::{
     collect::Collector,
     config::{Config, duration},
+    operational,
     store::{Store, monitoring_lock},
 };
 use clap::{Parser, Subcommand};
@@ -53,6 +54,15 @@ enum Command {
     History {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
+    },
+    /// Show retained, redacted journal evidence.
+    Logs {
+        #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+        #[arg(long)]
+        errors: bool,
+        #[arg(long, conflicts_with = "errors")]
+        groups: bool,
     },
     Config {
         #[command(subcommand)]
@@ -139,7 +149,32 @@ fn main() -> Result<()> {
             let limit = if once { Some(1) } else { iterations };
             let mut count = 0_u32;
             loop {
-                let sample = collector.sample(chrono::Utc::now().timestamp());
+                let mut sample = collector.sample(chrono::Utc::now().timestamp());
+                if config.services.enabled {
+                    match operational::services(config.services.max_units) {
+                        Ok(services) => sample.services = Some(services),
+                        Err(_) => sample.warnings.push(
+                            "systemd service coverage unavailable or exceeds collection limits"
+                                .into(),
+                        ),
+                    }
+                    sample.boot_id = casper::collect::read_bounded(std::path::Path::new(
+                        "/proc/sys/kernel/random/boot_id",
+                    ))
+                    .ok()
+                    .map(|s| s.trim().to_owned());
+                }
+                if config.journal.enabled {
+                    match operational::journal(store.journal_position()?.as_ref(), sample.timestamp, &config.journal) {
+                        Ok(batch) => {
+                            if batch.truncated {
+                                sample.warnings.push("Journal backlog remains; collection will resume at the saved cursor".into());
+                            }
+                            store.record_journal(&batch, sample.timestamp, &config)?;
+                        }
+                        Err(_) => sample.warnings.push("Journal coverage unavailable; check journal access and collection limits".into()),
+                    }
+                }
                 for transition in store.record(&sample, &config)? {
                     if cli.json {
                         output(
@@ -209,6 +244,7 @@ fn main() -> Result<()> {
                         ["cpu", "memory", "disk", "inodes"]
                             .iter()
                             .all(|m| s.metrics.contains_key(*m))
+                            && s.warnings.is_empty()
                     });
                     let healthy = fresh && active == 0 && complete;
                     output(
@@ -226,6 +262,17 @@ fn main() -> Result<()> {
                     output(incidents.first().context("incident not found")?, cli.json)?;
                 }
                 Command::History { limit } => output(&store.activity(limit as usize)?, cli.json)?,
+                Command::Logs {
+                    limit,
+                    errors,
+                    groups,
+                } => {
+                    if groups {
+                        output(&store.error_groups(limit as usize)?, cli.json)?;
+                    } else {
+                        output(&store.logs(limit as usize, errors)?, cli.json)?;
+                    }
+                }
                 _ => unreachable!(),
             }
         }

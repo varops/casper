@@ -23,6 +23,8 @@ pub struct Inventory {
     pub processes: Vec<Process>,
     pub processes_truncated: bool,
     pub scope: String,
+    #[serde(default)]
+    pub services: Option<Vec<crate::operational::Service>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +32,10 @@ pub struct Sample {
     pub timestamp: i64,
     pub metrics: BTreeMap<String, f64>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub services: Option<Vec<crate::operational::Service>>,
+    #[serde(default)]
+    pub boot_id: Option<String>,
 }
 
 pub fn read_bounded(path: &Path) -> Result<String> {
@@ -150,6 +156,7 @@ impl Collector {
             processes,
             processes_truncated: truncated,
             scope: "kernel-visible; filesystem readings refer to /; not cgroup-normalized".into(),
+            services: None,
         })
     }
 
@@ -208,6 +215,8 @@ impl Collector {
             timestamp,
             metrics,
             warnings,
+            services: None,
+            boot_id: None,
         }
     }
 }
