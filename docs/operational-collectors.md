@@ -65,9 +65,85 @@ shapes, credentialed URLs, and private-key blocks are masked. Other journal
 fields, environment variables, and command lines are not retained. This is
 best-effort masking, not a guarantee that arbitrary secrets or personal data can
 be recognized. Disable journal ingestion for logs that require stronger controls.
-Error groups combine the source unit and normalized redacted text, replacing
-decimal numbers and hexadecimal addresses. Groups/counts are evidence, not
-automatic frequency incidents or cross-source correlation.
+Sources distinguish trusted kernel transport, systemd service units, bounded
+syslog identifiers, and otherwise `host`. Error groups combine that source and
+normalized redacted text, replacing decimal numbers and hexadecimal addresses.
+Old schema-2 records keep their original groups; their source is the retained
+unit or `host`, since their transport was not retained.
+
+## Kernel events and error frequency
+
+Kernel-transport messages with known OOM, block I/O failure, filesystem
+error/corruption/read-only remount, or hardware-error signatures create one
+incident per category (`kernel:oom`, `kernel:disk_io`, `kernel:filesystem`,
+`kernel:hardware`). A user-space message or syslog tag named `kernel` does not
+establish kernel origin. Detection is signature-based, not a complete kernel
+fault parser. Kernel incidents remain `needs_review`: log silence cannot prove
+that the underlying fault recovered. There is no manual resolution command yet.
+
+Priorities 0–3 also count toward per-source rolling error-rate incidents.
+Defaults are ten errors in five minutes:
+
+```yaml
+journal:
+  error_window: 5m
+  errors_per_window: 10
+```
+
+Counts combine different message groups from the same source. Independent
+records crossing the count threshold establish failure immediately, without
+waiting for sustained metric samples. Counts use journal timestamps in
+`(now - window, now]`. Recovery requires a complete observed window plus
+`monitoring.recovery_samples` interval-separated polls below the count threshold.
+Collection failures, disabling ingestion, cursor resets, undrained backlogs,
+entry eviction within the active window, and policy changes break recovery
+evidence. Missing records may undercount errors but never prove recovery.
+Repeated polls do not manufacture recovery. Reopening reuses the incident ID.
+
+## Network
+
+`/proc/net/dev` and `/sys/class/net` provide interface flags, carrier state, and
+receive/transmit error counters. An administratively enabled interface without
+carrier establishes link failure; administratively disabled interfaces remain
+unknown, not failed or recovered. Error incidents require consecutive positive
+counter deltas, scoped to a boot and continuous samples. Counter resets and
+missing observations break evidence. State and sample limits prevent silent
+partial inventories.
+
+`/proc/net/tcp{,6}` lists TCP listeners; `/proc/net/udp{,6}` lists unconnected UDP
+bindings (not a claim that UDP applications are healthy). Addresses are scoped
+to Casper's network namespace. There is no process-owner mapping or automatic
+incident for a disappeared port yet. Defaults cap inventory at 256 interfaces
+and 1,024 listening endpoints, with a 128 KiB cap per diagnostic file.
+
+Optional `network.dns_names` (at most eight names) use `getent ahosts` through
+the host's NSS resolver, which includes hosts-file resolution. No external
+names are probed by default. Each name has a `network.dns_timeout` deadline
+(default two seconds, maximum five). Missing results and timeouts establish
+name-resolution failure; missing tools or unreadable output remain unknown.
+DNS and interface failures use the usual sustained/recovery sample counts.
+Removing a probe never proves recovery of its existing incident.
+
+## Symptom association
+
+`incidents` groups a service failure and journal error-rate incident from the
+same exact systemd unit when their latest observations are within 60 seconds.
+One primary includes `related_incidents`. An active symptom takes precedence
+over a resolved one, then service failure takes precedence over log frequency.
+Status counts active primary incidents. Individual IDs and audit transitions
+remain intact, and `incident <id>` still retrieves the individual record.
+This is conservative association, not a root-cause claim or a permanent merge;
+kernel, DNS, and cross-service correlation remain future work.
+
+## Storage
+
+Schema 3 stores service and network inventory once, alongside the latest metric sample,
+instead of duplicating it in every historical sample. Status and inventory still
+include current services; a failed latest collection returns `null`, not stale
+services. Migration from schemas 1 and 2 preserves incident and journal data,
+keeps the latest service snapshot, and removes repeated historical service lists.
+Freed SQLite pages are reused; migration does not automatically shrink the
+database file. Read-only commands can inspect schema-2 state without migrating it.
 
 ## Disposable-VM validation
 
@@ -80,5 +156,13 @@ backlog (reported) and while idle (must stay under 1% CPU and 50 MB RSS).
 Test state remains in the printed temporary directory. Never run this harness
 on a production machine.
 
-Docker and network discovery, application-file rotation, frequency incidents,
-and symptom correlation remain later milestone-2 work.
+`scripts/validate-detection-vm.py /path/to/linux/casper` additionally induces a
+real cgroup OOM in one transient unit capped at 32 MiB (swap disabled), exercises
+journal bursts/recovery/reopening, a disposable veth link pair, a loopback TCP
+listener, and host resolver probes, migrates 10,000 full schema-2 samples, and
+measures a fresh default-interval monitor against the same idle resource gates.
+It requires the same disposable-root environment, `systemd-run`, `getent`, and `ip`. Never run
+either harness on a production machine.
+
+Docker discovery, application-file rotation, dependencies, and broader symptom
+correlation remain later milestone-2 work.

@@ -14,7 +14,30 @@ pub struct Config {
     pub storage: Storage,
     pub services: Services,
     pub journal: Journal,
+    pub network: Network,
     pub ai: Option<Ai>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    pub enabled: bool,
+    pub max_interfaces: usize,
+    pub max_listeners: usize,
+    pub dns_names: Vec<String>,
+    pub dns_timeout: String,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_interfaces: 256,
+            max_listeners: 1024,
+            dns_names: Vec::new(),
+            dns_timeout: "2s".into(),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -40,6 +63,8 @@ pub struct Journal {
     pub max_entries_per_poll: usize,
     pub max_entries: usize,
     pub initial_lookback: String,
+    pub error_window: String,
+    pub errors_per_window: u32,
 }
 
 impl Default for Journal {
@@ -49,6 +74,8 @@ impl Default for Journal {
             max_entries_per_poll: 500,
             max_entries: 10000,
             initial_lookback: "5m".into(),
+            error_window: "5m".into(),
+            errors_per_window: 10,
         }
     }
 }
@@ -225,6 +252,27 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !(1..=4096).contains(&self.network.max_interfaces)
+            || !(1..=16384).contains(&self.network.max_listeners)
+            || self.network.dns_names.len() > 8
+            || duration(&self.network.dns_timeout)? > Duration::from_secs(5)
+            || self.network.dns_names.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 253
+                    || s.starts_with('-')
+                    || s.split('.').any(|label| {
+                        label.is_empty()
+                            || label.len() > 63
+                            || label.starts_with('-')
+                            || label.ends_with('-')
+                            || !label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+            })
+        {
+            bail!("invalid network collection limits or DNS probe names");
+        }
         if !(1..=4096).contains(&self.services.max_units)
             || !(1..=5000).contains(&self.journal.max_entries_per_poll)
             || !(1..=1_000_000).contains(&self.journal.max_entries)
@@ -233,6 +281,16 @@ impl Config {
         }
         if duration(&self.journal.initial_lookback)? > Duration::from_secs(86400) {
             bail!("journal initial lookback exceeds one day");
+        }
+        let window = duration(&self.journal.error_window)?;
+        if window > Duration::from_secs(86400)
+            || window > duration(&self.storage.diagnostic_retention)?
+            || self.journal.errors_per_window == 0
+            || self.journal.errors_per_window as usize > self.journal.max_entries
+        {
+            bail!(
+                "invalid journal error window or count (must fit diagnostic retention and entry limit)"
+            );
         }
         let interval = duration(&self.monitoring.interval)?;
         if interval > Duration::from_secs(86400) {
@@ -285,6 +343,19 @@ mod tests {
         assert!(Config::parse("monitoring:\n  intervall: 30s").is_err());
         assert_eq!(duration("30s").unwrap().as_secs(), 30);
         assert_eq!(Config::parse("").unwrap().monitoring.sustained_samples, 2);
+        for text in [
+            "journal:\n  error_window: 0s",
+            "journal:\n  errors_per_window: 0",
+            "journal:\n  errors_per_window: 11\n  max_entries: 10",
+            "journal:\n  error_window: 2d",
+            "storage:\n  diagnostic_retention: 1m",
+            "network:\n  dns_names: ['-oops']",
+            "network:\n  dns_names: ['https://example.com']",
+            "network:\n  dns_timeout: 6s",
+            "network:\n  max_listeners: 0",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
     }
     #[test]
     fn substitution_cannot_inject_yaml() {

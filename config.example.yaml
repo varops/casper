@@ -19,7 +19,16 @@ journal:
   initial_lookback: 5m
   max_entries_per_poll: 500
   max_entries: 10000
+  error_window: 5m
+  errors_per_window: 10
 storage:
   path: /var/lib/casper
   diagnostic_retention: 72h
   max_samples: 10000
+network:
+  enabled: true
+  max_interfaces: 256
+  max_listeners: 1024
+  # Opt-in names are checked through the host's resolver; no external probes by default.
+  dns_names: []
+  dns_timeout: 2s

@@ -23,6 +23,159 @@ fn config(dir: &Path, memory: u8) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn network_cli_listener_and_dns_failure_unknown_recovery_and_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    config(dir.path(), 100);
+    let path = dir.path().join("config.yaml");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("network:\n  dns_names: ['fixture.invalid']\n  dns_timeout: 1s\n");
+    fs::write(path, text).unwrap();
+    let script = dir.path().join("getent");
+    let write = |body: &str| {
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_casper"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .arg("--config")
+            .arg(dir.path().join("config.yaml"))
+            .arg("--state")
+            .arg(dir.path().join("state"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    write("exit 2");
+    assert!(execute(&["start", "--iterations", "2"]).status.success());
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0]["metric"], "network:dns:fixture.invalid");
+    let status: Value = serde_json::from_slice(&execute(&["status"]).stdout).unwrap();
+    assert!(
+        status["sample"]["network"]["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["address"] == "127.0.0.1" && l["port"] == port && l["protocol"] == "tcp")
+    );
+    write("printf '%s\\n' 'unavailable' >&2; exit 1");
+    assert!(execute(&["start", "--iterations", "2"]).status.success());
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents[0]["status"], "awaiting_recovery");
+    write("printf '%s\\n' '127.0.0.1 STREAM fixture.invalid'");
+    // The first restart poll can share a timestamp with the previous poll.
+    assert!(execute(&["start", "--iterations", "3"]).status.success());
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents[0]["status"], "resolved");
+    write("exec sleep 3");
+    assert!(execute(&["start", "--iterations", "3"]).status.success());
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents[0]["status"], "awaiting_recovery");
+    assert_eq!(incidents[0]["reopen_count"], 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn journal_cli_detects_kernel_and_rate_incidents_then_only_verifies_rate_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("journalctl");
+    fs::write(dir.path().join("config.yaml"),
+        "monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: 100\n    disk: 100\n    inodes: 100\nservices:\n  enabled: false\njournal:\n  error_window: 3s\n  errors_per_window: 2\n").unwrap();
+    let timestamp = (chrono::Utc::now().timestamp() - 1) * 1_000_000;
+    let records: String = [
+        (
+            "k1",
+            "kernel",
+            "Out of memory: Killed process 1 token=synthetic123",
+        ),
+        ("e1", "stdout", "connection refused"),
+        ("e2", "stdout", "request timed out"),
+    ]
+    .into_iter()
+    .map(|(cursor, transport, message)| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "__CURSOR":cursor,"__REALTIME_TIMESTAMP":timestamp.to_string(),
+                "_TRANSPORT":transport,"_SYSTEMD_UNIT":"worker.service",
+                "PRIORITY":"3","MESSAGE":message
+            })
+        )
+    })
+    .collect();
+    fs::write(&script, format!("#!/bin/sh\ncase \"$*\" in\n*--after-cursor=*) exit 0;;\n*) printf '%s' '{records}';;\nesac\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_casper"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .arg("--config")
+            .arg(dir.path().join("config.yaml"))
+            .arg("--state")
+            .arg(dir.path().join("state"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = execute(&["start", "--once"]);
+    assert!(started.status.success(), "{started:?}");
+    assert_eq!(
+        String::from_utf8(started.stdout)
+            .unwrap()
+            .matches("incident.detected")
+            .count(),
+        2
+    );
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert_eq!(incidents.len(), 2);
+    assert!(
+        incidents
+            .iter()
+            .any(|i| i["metric"] == "kernel:oom" && i["status"] == "needs_review")
+    );
+    assert!(
+        !serde_json::to_string(&incidents)
+            .unwrap()
+            .contains("synthetic123")
+    );
+    let restored = execute(&["start", "--iterations", "5"]);
+    assert!(restored.status.success(), "{restored:?}");
+    let incidents: Vec<Value> = serde_json::from_slice(&execute(&["incidents"]).stdout).unwrap();
+    assert!(
+        incidents
+            .iter()
+            .any(|i| i["metric"] == "journal:worker.service" && i["status"] == "resolved")
+    );
+    assert!(
+        incidents
+            .iter()
+            .any(|i| i["metric"] == "kernel:oom" && i["status"] == "needs_review")
+    );
+    assert!(!execute(&["health"]).status.success());
+}
+
+#[test]
 fn init_is_private_and_never_overwrites() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

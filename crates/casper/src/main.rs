@@ -150,6 +150,36 @@ fn main() -> Result<()> {
             let mut count = 0_u32;
             loop {
                 let mut sample = collector.sample(chrono::Utc::now().timestamp());
+                let mut transitions = Vec::new();
+                sample.boot_id = casper::collect::read_bounded(std::path::Path::new(
+                    "/proc/sys/kernel/random/boot_id",
+                ))
+                .ok()
+                .map(|s| s.trim().to_owned());
+                if config.network.enabled {
+                    match casper::network::collect(
+                        std::path::Path::new("/proc"),
+                        std::path::Path::new("/sys"),
+                        &config.network,
+                    ) {
+                        Ok(network) => {
+                            if network.dns.values().any(Option::is_none)
+                                || network
+                                    .interfaces
+                                    .iter()
+                                    .any(|i| i.admin_up && i.carrier.is_none())
+                            {
+                                sample
+                                    .warnings
+                                    .push("Network probe coverage incomplete".into());
+                            }
+                            sample.network = Some(network);
+                        }
+                        Err(_) => sample.warnings.push(
+                            "Network coverage unavailable or exceeds collection limits".into(),
+                        ),
+                    }
+                }
                 if config.services.enabled {
                     match operational::services(config.services.max_units) {
                         Ok(services) => sample.services = Some(services),
@@ -158,24 +188,33 @@ fn main() -> Result<()> {
                                 .into(),
                         ),
                     }
-                    sample.boot_id = casper::collect::read_bounded(std::path::Path::new(
-                        "/proc/sys/kernel/random/boot_id",
-                    ))
-                    .ok()
-                    .map(|s| s.trim().to_owned());
                 }
                 if config.journal.enabled {
-                    match operational::journal(store.journal_position()?.as_ref(), sample.timestamp, &config.journal) {
+                    match operational::journal(
+                        store.journal_position()?.as_ref(),
+                        sample.timestamp,
+                        &config.journal,
+                    ) {
                         Ok(batch) => {
                             if batch.truncated {
                                 sample.warnings.push("Journal backlog remains; collection will resume at the saved cursor".into());
                             }
-                            store.record_journal(&batch, sample.timestamp, &config)?;
+                            transitions.extend(store.record_journal(
+                                &batch,
+                                sample.timestamp,
+                                &config,
+                            )?);
                         }
-                        Err(_) => sample.warnings.push("Journal coverage unavailable; check journal access and collection limits".into()),
+                        Err(_) => {
+                            store.journal_gap()?;
+                            sample.warnings.push("Journal coverage unavailable; check journal access and collection limits".into());
+                        }
                     }
+                } else {
+                    store.journal_gap()?;
                 }
-                for transition in store.record(&sample, &config)? {
+                transitions.extend(store.record(&sample, &config)?);
+                for transition in transitions {
                     if cli.json {
                         output(
                             &serde_json::json!({"transition":transition,"timestamp":sample.timestamp}),
@@ -238,7 +277,7 @@ fn main() -> Result<()> {
                                 <= 2 * duration(&config.monitoring.interval).unwrap().as_secs()
                                     as i64
                     });
-                    let incidents = store.incidents(None)?;
+                    let incidents = store.grouped_incidents()?;
                     let active = incidents.iter().filter(|i| i.status != "resolved").count();
                     let complete = sample.as_ref().is_some_and(|s| {
                         ["cpu", "memory", "disk", "inodes"]
@@ -256,7 +295,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Command::Inventory => output(&store.inventory()?, cli.json)?,
-                Command::Incidents => output(&store.incidents(None)?, cli.json)?,
+                Command::Incidents => output(&store.grouped_incidents()?, cli.json)?,
                 Command::Incident { id } => {
                     let incidents = store.incidents(Some(&id))?;
                     output(incidents.first().context("incident not found")?, cli.json)?;

@@ -34,19 +34,28 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Quiet history while healthy
 - [x] CLI: `init`, `start`, `status`, `health`, `inventory`, `incidents`, `incident`, `history`, `config validate`, `doctor`, `version`, with JSON output
 - [x] Non-root Docker runtime and Linux test stage
-- [x] Measure idle memory and CPU against the PRD targets (VM, 1 vCPU: 0.39% CPU, 7.5 MiB RSS at the default 30s interval; 24-hour run still pending)
+- [x] Measure idle memory and CPU against the PRD targets (latest VM checks, 1 vCPU: 0.41–0.73% CPU, 8.25–11.56 MiB RSS at the default 30s interval; 24-hour run still pending)
 
 ## 3. Operational discovery and evidence (milestone 2)
 
 - [x] systemd services: discovery, failures, restarts (validated on the Ubuntu 24.04 VM)
 - [ ] Docker containers through a read-only proxy: health, exit codes, logs
-- [ ] Listening ports, interfaces, network, and DNS checks
+- [x] Listening ports, interface carrier/error counters, and opt-in host resolver probes (real veth/link and resolver failures validated on the VM; error-counter increments covered by fixtures)
 - [x] journald logs with persisted cursors, invalid-cursor recovery, and bounded backlog
-- [ ] Kernel events and application log files with rotation handling
+- [x] Kernel event signatures: OOM, block I/O, filesystem, and hardware errors (real cgroup OOM on VM; other signatures covered by fixtures)
+- [ ] Application log files with rotation handling
 - [x] Error grouping and best-effort redaction of retained journal messages
-- [ ] Error-frequency detection
+- [x] Per-source rolling error-frequency incidents with coverage-aware recovery and reopening
+- [x] Compact latest operational snapshots; migrate schemas 1/2 without losing incidents or journal evidence (VM: 10,000 samples with 172 services, 299.7 MB → 2.05 MB retained sample JSON; 278-byte maximum sample)
 - [ ] External dependencies: configured, inferred, status pages, connectivity checks
-- [ ] Correlate related symptoms into one incident
+- [x] Group service failures and journal bursts from the same unit under one primary, preserving individual IDs and recovery
+- [ ] Broader causal correlation across kernel, network, dependencies, and services
+
+Latest validation: 29 Casper tests on macOS, 33 on Linux, fmt/clippy clean.
+Both disposable-VM harnesses pass, including real OOM, journal bursts, link
+failure/recovery, DNS failure, schema migration, permissions, and resource gates.
+Backlog draining: 0.77% CPU, 11.88 MiB RSS. Kernel incidents remain open for review;
+there is not yet a manual-resolution command.
 
 ## 4. AI investigation (milestone 3)
 
@@ -68,6 +77,6 @@ details live in [the implementation plan](implementation-plan.md) and
 
 - [ ] Dedicated unprivileged systemd service and install/uninstall script
 - [ ] Linux x86-64 and ARM64 builds with checksums; CI
-- [ ] Validate on the Linux VM: systemd, host metrics, journald, restarts
+- [x] Validate on the Linux VM: systemd, host metrics, journald, restarts, core detection
 - [ ] Run the PRD incident benchmark scenarios
 - [ ] 24-hour healthy-silence test

@@ -14,7 +14,7 @@ assistant skills, Matrix/Telegram/Discord transports, or auto-review features.
 This is an independent source snapshot, not a Git submodule or Git dependency.
 The inherited textual shell policy is not a production authorization boundary.
 
-## Milestone 1: deterministic vertical slice (current)
+## Milestone 1: deterministic vertical slice
 
 - Strict YAML configuration, safe environment substitution, validated intervals,
   thresholds, retention, and sample limits. No credentials printed.
@@ -35,7 +35,7 @@ Exit: reproducible Docker tests demonstrate healthy silence, sustained detection
 deduplication, transient filtering, verified recovery, reopening, bounded storage,
 and restart restoration. Report rather than conceal unsupported host checks.
 
-## Milestone 2: operational discovery and evidence
+## Milestone 2: operational discovery and evidence (current)
 
 Read-only systemd adapters; Docker inventory and logs only through an explicitly
 configured read-only proxy, never unrestricted socket membership; journald and
@@ -44,6 +44,13 @@ Network/DNS/service/container health, OOM/kernel events, redaction, similarity
 grouping, error-frequency detection, and evidence correlation.
 Dependencies: configured inventory, corroborated inferences, rate-limited status
 adapters, local connectivity evidence, and local verification after remote recovery.
+
+Implemented core: systemd lifecycle, resumable journald evidence, kernel-event
+signatures, per-source rolling error frequency, interface/listener discovery,
+opt-in host resolver probes, same-unit symptom association, and compact latest
+operational snapshots. Broader causal correlation, containers, application-file
+rotation, and external dependencies are still pending. See
+[operational collectors](operational-collectors.md) for coverage and limits.
 
 ## Milestone 3: bounded investigation
 

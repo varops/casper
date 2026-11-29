@@ -241,6 +241,28 @@ fn show_services(units: &[String]) -> Result<Vec<Service>> {
     parse_services(std::str::from_utf8(&output.stdout)?, units)
 }
 
+pub fn resolve_name(name: &str, timeout: Duration) -> Option<bool> {
+    let output = match command("getent", &["ahosts".into(), name.into()], timeout, 16384) {
+        Ok(output) => output,
+        Err(error) if error.to_string().ends_with("exceeded collection timeout") => {
+            return Some(false);
+        }
+        Err(_) => return None,
+    };
+    if output.truncated || !output.stderr.is_empty() {
+        return None;
+    }
+    if output.success {
+        Some(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+        }))
+    } else {
+        Some(false)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub cursor: String,
@@ -249,6 +271,45 @@ pub struct JournalEntry {
     pub unit: Option<String>,
     pub message: String,
     pub group: String,
+    #[serde(default = "host_source")]
+    pub source: String,
+}
+
+fn host_source() -> String {
+    "host".into()
+}
+
+impl JournalEntry {
+    pub fn kernel_event(&self) -> Option<&'static str> {
+        if self.source != "kernel" {
+            return None;
+        }
+        let message = self.message.to_lowercase();
+        if message.contains("out of memory: killed process")
+            || message.contains("memory cgroup out of memory: killed process")
+            || message.contains("oom-kill:")
+        {
+            Some("oom")
+        } else if message.contains("i/o error, dev ")
+            || message.contains("i/o error on dev ")
+            || message.contains("blk_update_request:") && message.contains("error")
+        {
+            Some("disk_io")
+        } else if message.contains("ext4-fs error")
+            || message.contains("btrfs error")
+            || message.contains("xfs") && message.contains("corruption")
+            || message.contains("remounting filesystem read-only")
+        {
+            Some("filesystem")
+        } else if message.contains("hardware error")
+            || message.contains("machine check exception")
+            || message.contains("uncorrected") && message.contains("edac")
+        {
+            Some("hardware")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -323,16 +384,30 @@ pub fn parse_journal(bytes: &[u8], max_entries: usize, truncated: bool) -> Resul
             .as_str()
             .filter(|s| valid_unit(s))
             .map(str::to_owned);
+        // _TRANSPORT is a trusted journald field. Never infer kernel origin
+        // from user-controlled message text or SYSLOG_IDENTIFIER.
+        let source = if value["_TRANSPORT"].as_str() == Some("kernel") {
+            "kernel".to_owned()
+        } else if let Some(unit) = &unit {
+            unit.clone()
+        } else {
+            value["SYSLOG_IDENTIFIER"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                })
+                .map(|s| format!("syslog:{s}"))
+                .unwrap_or_else(host_source)
+        };
         let message = value["MESSAGE"]
             .as_str()
             .map(redact)
             .unwrap_or_else(|| "[non-text journal message]".into());
         let normalized = patterns().3.replace_all(&message, "<n>").to_lowercase();
-        let group = format!(
-            "{}:{}",
-            unit.as_deref().unwrap_or("kernel-or-host"),
-            normalized
-        );
+        let group = format!("{}:{}", source, normalized);
         entries.push(JournalEntry {
             cursor: cursor.clone(),
             timestamp_us,
@@ -340,6 +415,7 @@ pub fn parse_journal(bytes: &[u8], max_entries: usize, truncated: bool) -> Resul
             unit,
             message,
             group,
+            source,
         });
         position = Some(JournalPosition {
             cursor,
@@ -402,6 +478,59 @@ pub fn journal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_detection_requires_trusted_origin_and_specific_failures() {
+        for (message, kind) in [
+            ("Out of memory: Killed process 123 (worker)", Some("oom")),
+            (
+                "Memory cgroup out of memory: Killed process 123",
+                Some("oom"),
+            ),
+            ("oom-kill:constraint=CONSTRAINT_MEMCG", Some("oom")),
+            ("blk_update_request: I/O error, dev vda", Some("disk_io")),
+            ("EXT4-fs error (device vda): corruption", Some("filesystem")),
+            (
+                "BTRFS error (device vda): bad tree block",
+                Some("filesystem"),
+            ),
+            (
+                "XFS (vda): Metadata corruption detected",
+                Some("filesystem"),
+            ),
+            (
+                "EXT4-fs: Remounting filesystem read-only",
+                Some("filesystem"),
+            ),
+            ("mce: [Hardware Error]: events logged", Some("hardware")),
+            ("EDAC MC0: 1 Uncorrected error", Some("hardware")),
+            ("Machine check: initializing support", None),
+            ("EXT4-fs: mounted filesystem", None),
+            ("EDAC: corrected error", None),
+            ("worker reports out of memory", None),
+            ("no I/O errors", None),
+        ] {
+            let text = serde_json::json!({"__CURSOR":"k","__REALTIME_TIMESTAMP":"1000000",
+                "_TRANSPORT":"kernel","MESSAGE":message})
+            .to_string();
+            let mut entry = parse_journal(text.as_bytes(), 10, false)
+                .unwrap()
+                .entries
+                .remove(0);
+            assert_eq!(entry.kernel_event(), kind, "{message}");
+            entry.source = "syslog:kernel".into();
+            assert_eq!(entry.kernel_event(), None);
+        }
+        let text = serde_json::json!({"__CURSOR":"h","__REALTIME_TIMESTAMP":"1000000",
+            "SYSLOG_IDENTIFIER":"kernel","MESSAGE":"Out of memory: Killed process 123"})
+        .to_string();
+        let entry = parse_journal(text.as_bytes(), 10, false)
+            .unwrap()
+            .entries
+            .remove(0);
+        assert_eq!(entry.source, "syslog:kernel");
+        assert_eq!(entry.kernel_event(), None);
+    }
 
     #[test]
     fn command_bounds_output_and_time() {
