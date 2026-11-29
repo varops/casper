@@ -7,7 +7,7 @@ AI investigates significant events. Healthy operation is quiet.
 
 This repository is under active development, not a production-ready release.
 The monitoring foundation includes persisted incidents, systemd service checks,
-bounded journal ingestion, network checks, and bounded AI investigation.
+bounded journal and opt-in application-file ingestion, network checks, and bounded AI investigation.
 Docker checks, communication, and interactive execution remain in progress.
 
 ## Safety model

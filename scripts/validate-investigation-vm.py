@@ -113,7 +113,7 @@ try:
     assert len(requests) == 1, requests
     conn = sqlite3.connect(state / "casper.db")
     assert conn.execute("SELECT count(*) FROM samples").fetchone()[0] == 8
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
     incident_id = jobs[0]["incident_id"]
     assert data("incident", incident_id)["status"] == "awaiting_recovery"
     print("PASS automatic incident queue, provider outage, deduplication, monitoring continues", flush=True)

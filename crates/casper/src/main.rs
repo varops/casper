@@ -55,7 +55,7 @@ enum Command {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
-    /// Show retained, redacted journal evidence.
+    /// Show retained, redacted journal and application-file evidence.
     Logs {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
@@ -237,6 +237,11 @@ fn main() -> Result<()> {
                 } else {
                     store.journal_gap()?;
                 }
+                sample.warnings.extend(store.collect_application_logs(
+                    &config.application_logs,
+                    sample.timestamp,
+                    &config,
+                )?);
                 transitions.extend(store.record(&sample, &config)?);
                 for transition in transitions {
                     if cli.json {

@@ -339,6 +339,11 @@ pub fn redact(text: &str) -> String {
     redact_text(text).chars().take(2048).collect()
 }
 
+pub(crate) fn error_group(source: &str, message: &str) -> String {
+    let normalized = patterns().3.replace_all(message, "<n>").to_lowercase();
+    format!("{source}:{normalized}")
+}
+
 pub(crate) fn redact_text(text: &str) -> String {
     let (credentials, auth, tokens, _) = patterns();
     // Multi-line secrets and binary messages are not useful diagnostic summaries.
@@ -409,8 +414,7 @@ pub fn parse_journal(bytes: &[u8], max_entries: usize, truncated: bool) -> Resul
             .as_str()
             .map(redact)
             .unwrap_or_else(|| "[non-text journal message]".into());
-        let normalized = patterns().3.replace_all(&message, "<n>").to_lowercase();
-        let group = format!("{}:{}", source, normalized);
+        let group = error_group(&source, &message);
         entries.push(JournalEntry {
             cursor: cursor.clone(),
             timestamp_us,

@@ -123,7 +123,7 @@ impl Store {
         let conn = Connection::open(db)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 4 {
+        if version > 5 {
             bail!("database schema is newer than this Casper version");
         }
         conn.execute_batch("
@@ -176,6 +176,9 @@ impl Store {
               lease TEXT, result TEXT, error TEXT
             );
             CREATE INDEX IF NOT EXISTS investigations_due ON investigations(status,next_at);
+            CREATE TABLE IF NOT EXISTS file_positions (
+              name TEXT PRIMARY KEY, data TEXT NOT NULL
+            );
         ")?;
         if version < 3 {
             conn.execute_batch("
@@ -189,7 +192,7 @@ impl Store {
                   WHERE json_type(data,'$.services') IS NOT NULL;
             ")?;
         }
-        conn.execute_batch("PRAGMA user_version=4; COMMIT;")?;
+        conn.execute_batch("PRAGMA user_version=5; COMMIT;")?;
         Ok(Self { conn })
     }
 
@@ -776,7 +779,7 @@ fn observe_error_rates(
     let end = timestamp.saturating_mul(1_000_000);
     let counts: std::collections::BTreeMap<String, u32> = tx
         .prepare(
-            "SELECT source,count(*) FROM journal_entries WHERE priority<=3
+            "SELECT source,count(*) FROM journal_entries WHERE priority<=3 AND source NOT LIKE 'file:%'
          AND timestamp_us>?1 AND timestamp_us<=?2 GROUP BY source",
         )?
         .query_map(params![cutoff, end], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1511,7 +1514,7 @@ mod tests {
             s.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            4
+            5
         );
     }
     #[test]

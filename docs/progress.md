@@ -43,9 +43,11 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Listening ports, interface carrier/error counters, and opt-in host resolver probes (real veth/link and resolver failures validated on the VM; error-counter increments covered by fixtures)
 - [x] journald logs with persisted cursors, invalid-cursor recovery, and bounded backlog
 - [x] Kernel event signatures: OOM, block I/O, filesystem, and hardware errors (real cgroup OOM on VM; other signatures covered by fixtures)
-- [ ] Application log files with rotation handling
-- [x] Error grouping and best-effort redaction of retained journal messages
-- [x] Per-source rolling error-frequency incidents with coverage-aware recovery and reopening
+- [x] Opt-in application log files with persisted cursors, rotation draining, truncation detection, and bounded redacted evidence (Linux CLI and VM validated)
+- [ ] Automatic application-log discovery and event timestamp parsers
+- [ ] File error-rate incidents with independent, coverage-aware recovery
+- [x] Error grouping and best-effort redaction of retained journal and application-file messages
+- [x] Per-source journal error-frequency incidents with coverage-aware recovery and reopening
 - [x] Compact latest operational snapshots; migrate schemas 1/2 without losing incidents or journal evidence (VM: 10,000 samples with 172 services, 299.7 MB → 2.05 MB retained sample JSON; 278-byte maximum sample)
 - [ ] External dependencies: configured, inferred, status pages, connectivity checks
 - [x] Group service failures and journal bursts from the same unit under one primary, preserving individual IDs and recovery
@@ -64,11 +66,15 @@ Kernel incidents remain open for review; there is not yet a manual-resolution co
 - [ ] Live provider testing with user-supplied credentials
 - [ ] Fresh read-only probes during an investigation (currently retained evidence only)
 
-Latest validation: 39 Casper tests on macOS, 47 on Linux plus 161 provider tests,
-fmt/clippy clean. All three disposable-VM harnesses pass. Investigation harness:
-automatic incident queueing, outage retry after restart, slow provider does not
-block polling or shutdown, and idle 0.38% CPU / 7.38 MiB RSS without AI versus
-0.45% CPU / 7.62 MiB RSS with AI configured, with zero healthy inference.
+Latest validation: 49 Casper tests on macOS, 56 on Linux plus 161 provider tests,
+fmt/clippy clean. All four disposable-VM harnesses pass; the application-file
+harness was rerun on the final binary after reusing the existing SHA-256 dependency.
+With 16 configured files, final idle use is 0.45% CPU / 8.50 MiB RSS at the default
+30s interval. Fresh maximum-budget polls take 0.23s / 10.22 MiB RSS (1 MiB byte
+budget) and 0.35s / 10.60 MiB RSS (5,000-line budget, 4,992 after equal division).
+The operational, detection, and investigation regression harnesses also pass,
+including zero healthy inference, provider-outage restart retries, and responsive
+monitoring/shutdown during a slow provider call.
 
 ## 5. Communication and user-requested execution (milestone 4)
 

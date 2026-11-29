@@ -15,7 +15,40 @@ pub struct Config {
     pub services: Services,
     pub journal: Journal,
     pub network: Network,
+    pub application_logs: ApplicationLogs,
     pub ai: Option<Ai>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApplicationLogs {
+    pub sources: Vec<LogFile>,
+    pub max_bytes_per_poll: usize,
+    pub max_lines_per_poll: usize,
+}
+
+impl Default for ApplicationLogs {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            max_bytes_per_poll: 131072,
+            max_lines_per_poll: 500,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogFile {
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default = "text_format")]
+    pub format: String,
+    pub error_pattern: Option<String>,
+}
+
+fn text_format() -> String {
+    "text".into()
 }
 
 #[derive(Clone, Deserialize)]
@@ -278,6 +311,46 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let logs = &self.application_logs;
+        let mut names = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeSet::new();
+        if logs.sources.len() > 16
+            || !(1024..=1048576).contains(&logs.max_bytes_per_poll)
+            || !(1..=5000).contains(&logs.max_lines_per_poll)
+            || logs.max_bytes_per_poll < logs.sources.len() * 1024
+            || logs.max_lines_per_poll < logs.sources.len()
+        {
+            bail!("invalid application log collection limits");
+        }
+        for source in &logs.sources {
+            if source.name.is_empty()
+                || source.name.len() > 64
+                || !source
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                || !names.insert(&source.name)
+                || !paths.insert(&source.path)
+                || !source.path.is_absolute()
+                || source
+                    .path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || !["text", "json"].contains(&source.format.as_str())
+                || (source.format == "json" && source.error_pattern.is_some())
+            {
+                bail!("invalid application log source");
+            }
+            if let Some(pattern) = &source.error_pattern
+                && (pattern.len() > 1024
+                    || regex::RegexBuilder::new(pattern)
+                        .size_limit(1048576)
+                        .build()
+                        .is_err())
+            {
+                bail!("invalid application log error pattern");
+            }
+        }
         if !(1..=4096).contains(&self.network.max_interfaces)
             || !(1..=16384).contains(&self.network.max_listeners)
             || self.network.dns_names.len() > 8

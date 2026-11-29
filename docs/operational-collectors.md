@@ -71,6 +71,73 @@ normalized redacted text, replacing decimal numbers and hexadecimal addresses.
 Old schema-2 records keep their original groups; their source is the retained
 unit or `host`, since their transport was not retained.
 
+## Application log files
+
+Application files are opt-in. No directories are automatically scanned for logs.
+Configure at most 16 named absolute paths:
+
+```yaml
+application_logs:
+  max_bytes_per_poll: 131072
+  max_lines_per_poll: 500
+  sources:
+    - name: worker
+      path: /var/log/worker/application.log
+      format: json
+    - name: proxy
+      path: /var/log/proxy/error.log
+      format: text
+      error_pattern: '(?i)\b(error|fatal)\b'
+```
+
+Budgets are totals shared evenly across configured sources, not per-file limits.
+Maximum totals are 1 MiB and 5,000 lines. Each source must receive at least 1 KiB
+and one line. Collection starts at byte zero on first configuration, drains a
+bounded backlog, and then follows append operations. Timestamps are ingestion
+times, **not** parsed event times. Backlogs and unterminated records produce
+coverage warnings; they do not establish current application health.
+
+Only regular files are accepted. Leaf symlinks, devices, directories, and FIFOs
+are rejected. Nonblocking opens prevent FIFO substitution from hanging collection.
+The configured parent directory is trusted; this is not a filesystem sandbox.
+Give the daemon read access to the selected files, not arbitrary root access.
+
+JSON Lines require a string `message`. A string `level` recognizes fatal/critical,
+error, warn/warning, info, debug/trace. Unrecognized or missing levels remain
+unknown. No other JSON fields are retained. Text files keep severity unknown
+unless their optional bounded regular expression matches, in which case they
+appear in `logs --errors` and `logs --groups`. This is a configured heuristic,
+not an automatic severity parser.
+
+Messages use the same best-effort redaction and 2,048-character cap as journal
+messages. Malformed JSON and non-UTF-8 lines become placeholders with coverage
+warnings, never raw fallback messages. Partial raw records are not persisted.
+The record byte limit is the smaller of 64 KiB and that source's share of the
+byte budget, including the newline. Oversized records are discarded in bounded
+chunks until the next newline, so one huge record cannot stall all later evidence.
+
+Schema 5 stores device/inode, byte offset, a generation ID, and a SHA-256 digest
+of the preceding 64 bytes. Positions and redacted entries commit together.
+Restarts do not duplicate already consumed records. Changing a source's path,
+format, or error expression resets its cursor and reports a possible gap.
+Removed sources lose their cursors.
+
+On rename rotation, Casper searches at most 128 entries in the same directory
+for the old inode, drains it before switching to the replacement, and reports
+discarded unterminated suffixes. A missing/unreadable replacement stays
+unavailable. Missing old inodes, copytruncate, and changed offset anchors report
+possible gaps. This includes detectable truncate-and-regrow between polls.
+There is no guarantee for overwrites that preserve the sampled anchor, inode
+reuse with identical anchors, multiple rotations between polls, compressed or
+moved-away rotations, or writes to an old inode after it was drained.
+
+File entries have sources `file:<name>` and share the journal entry cap and
+diagnostic retention. They are available through `logs`, `logs --errors`,
+`logs --groups`, and investigation evidence tools. File traffic that evicts
+journal-window evidence resets journal recovery coverage. Journal polls never
+establish file error-rate coverage. **Automatic file error-rate incidents,
+application log discovery, and event timestamp parsers remain future work.**
+
 ## Kernel events and error frequency
 
 Kernel-transport messages with known OOM, block I/O failure, filesystem
@@ -164,5 +231,14 @@ measures a fresh default-interval monitor against the same idle resource gates.
 It requires the same disposable-root environment, `systemd-run`, `getent`, and `ip`. Never run
 either harness on a production machine.
 
-Docker discovery, application-file rotation, dependencies, and broader symptom
-correlation remain later milestone-2 work.
+`scripts/validate-application-logs-vm.py /path/to/linux/casper` exercises real
+file tails across process restarts, rename rotation with undrained backlog,
+copytruncate/regrowth, unavailable paths, FIFO/symlink rejection, oversized-record
+draining, redaction, and grouping. It measures fresh processes at the maximum
+byte budget, maximum line count, and default-interval idle with 16 sources.
+The same memory gate applies to all three; the idle CPU gate is below 1%.
+Fixtures remain in the printed temporary directory. Run only on the authorized
+disposable Linux VM.
+
+Docker discovery, automatic application-log discovery and rate incidents,
+dependencies, and broader symptom correlation remain later milestone-2 work.

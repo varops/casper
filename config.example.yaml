@@ -33,6 +33,21 @@ network:
   dns_names: []
   dns_timeout: 2s
 
+# Opt-in regular-file tails. Budgets are totals, shared across at most 16 sources.
+# JSON Lines retain only message and recognized level, never other fields.
+application_logs:
+  sources: []
+  max_bytes_per_poll: 131072
+  max_lines_per_poll: 500
+#  sources:
+#    - name: worker
+#      path: /var/log/worker/application.log
+#      format: json
+#    - name: proxy
+#      path: /var/log/proxy/error.log
+#      format: text
+#      error_pattern: '(?i)\b(error|fatal)\b'  # optional, heuristic
+
 # Optional: sends retained, best-effort redacted diagnostic evidence to this
 # provider for incidents and explicit questions. Use your own model and key.
 # ai:

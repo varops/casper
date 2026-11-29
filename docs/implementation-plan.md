@@ -48,8 +48,10 @@ adapters, local connectivity evidence, and local verification after remote recov
 Implemented core: systemd lifecycle, resumable journald evidence, kernel-event
 signatures, per-source rolling error frequency, interface/listener discovery,
 opt-in host resolver probes, same-unit symptom association, and compact latest
-operational snapshots. Broader causal correlation, containers, application-file
-rotation, and external dependencies are still pending. See
+operational snapshots. Opt-in application-file tails now persist cursors, drain
+rename rotations, detect truncation, and expose bounded redacted evidence.
+Broader causal correlation, containers, automatic application-log discovery and
+file error-rate incidents, and external dependencies are still pending. See
 [operational collectors](operational-collectors.md) for coverage and limits.
 
 ## Milestone 3: bounded investigation (implemented)
