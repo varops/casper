@@ -1,0 +1,16 @@
+# Milestone 1 runs without inference. AI adapters are integrated in milestone 3.
+monitoring:
+  interval: 30s
+  discovery_interval: 1h
+  sustained_samples: 2
+  recovery_samples: 2
+  max_processes: 256
+  thresholds:
+    cpu: 90
+    memory: 90
+    disk: 85
+    inodes: 85
+storage:
+  path: /var/lib/casper
+  diagnostic_retention: 72h
+  max_samples: 10000

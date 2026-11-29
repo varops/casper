@@ -1,0 +1,26 @@
+# Adopted source provenance
+
+- Source: https://gitlab.com/ArkHost/oscar-agent
+- Revision: f1af09a91feaf5395bca0def18455472545d31b5
+- Version: 0.1.31
+- Retrieved: 2026-11-29
+- License: MIT, Copyright (c) 2026 ArkHost. Full text: `LICENSE`.
+- Included crates: oscar-core, oscar-providers, oscar-approval, oscar-net,
+  oscar-testkit (development only), including their original tests.
+
+This is an independently maintained source snapshot, not an upstream tracking
+configuration. The inherited runtime source is initially unchanged. Its workspace
+metadata/dependency definitions are supplied by Casper's root Cargo.toml.
+The original THIRD_PARTY_NOTICES.md is retained for provenance, but describes
+Oscar's complete distribution; Casper does not ship all of those components.
+Generate and review the actual Casper binary dependency notices before release.
+No upstream bundled skills or Matrix components have been adopted.
+
+The approval heredoc regression tests also retain four original source files
+as fixtures under `oscar-approval/tests/fixtures/upstream/`: the dashboard's
+`app.js`, CLI `live.rs`, `docs/hooks.md`, and workspace `Cargo.toml`. They are
+test inputs only, not compiled or shipped as features. The test's four paths
+were adapted to their fixture locations; its assertions and timing gates were
+not weakened.
+
+The providers' test RSA key is a published throwaway fixture, not a credential.

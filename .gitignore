@@ -1,0 +1,8 @@
+/target/
+/state/
+*.db
+*.db-shm
+*.db-wal
+.env
+secrets.env
+.DS_Store

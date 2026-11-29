@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = ["crates/casper", "vendor/oscar/crates/*"]
+default-members = ["crates/casper"]
+
+# This license applies to the inherited Oscar crates only. Casper's own
+# package intentionally has no license declaration until a license is chosen.
+[workspace.package]
+version = "0.1.31"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+[workspace.dependencies]
+oscar-core = { path = "vendor/oscar/crates/oscar-core" }
+oscar-providers = { path = "vendor/oscar/crates/oscar-providers" }
+oscar-approval = { path = "vendor/oscar/crates/oscar-approval" }
+oscar-net = { path = "vendor/oscar/crates/oscar-net" }
+oscar-testkit = { path = "vendor/oscar/crates/oscar-testkit" }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "sync", "fs"] }
+tracing = "0.1"
+zeroize = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

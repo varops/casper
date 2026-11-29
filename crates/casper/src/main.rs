@@ -1,0 +1,234 @@
+use anyhow::{Context, Result, bail};
+use casper::{
+    collect::Collector,
+    config::{Config, duration},
+    store::{Store, monitoring_lock},
+};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::mpsc,
+    time::Instant,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "casper",
+    version,
+    about = "The friendly ghost in the machine: a resident SRE agent"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write a private example configuration. Never overwrites a file.
+    Init,
+    /// Run monitoring in the foreground (systemd will supervise this process).
+    Start {
+        #[arg(long, conflicts_with = "iterations")]
+        once: bool,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+        iterations: Option<u32>,
+    },
+    Status,
+    Health,
+    Inventory,
+    Incidents,
+    Incident {
+        id: String,
+    },
+    History {
+        #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    Doctor,
+    Version,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    Validate,
+}
+
+fn output(value: &impl Serialize, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(value)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| "/etc/casper/config.yaml".into());
+    if matches!(cli.command, Command::Version) {
+        return output(
+            &serde_json::json!({"name":"casper","version":env!("CARGO_PKG_VERSION")}),
+            cli.json,
+        );
+    }
+    if matches!(cli.command, Command::Init) {
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&config_path)
+            .context("cannot create configuration (existing files are never overwritten)")?;
+        file.write_all(include_str!("../../../config.example.yaml").as_bytes())?;
+        file.sync_all()?;
+        return output(
+            &serde_json::json!({"config":config_path,"next":"Review the configuration, then run casper start"}),
+            cli.json,
+        );
+    }
+    let mut config = if cli.config.is_some()
+        || config_path.exists()
+        || matches!(cli.command, Command::Config { .. })
+    {
+        Config::load(&config_path)?
+    } else {
+        Config::default()
+    };
+    if let Some(path) = cli.state {
+        config.storage.path = path;
+    }
+    config.validate()?;
+    match cli.command {
+        Command::Start { once, iterations } => {
+            if !cfg!(target_os = "linux") {
+                bail!("monitoring requires Linux; use the Docker development image");
+            }
+            let _lock = monitoring_lock(&config.storage.path)?;
+            let mut store = Store::open(&config.storage.path)?;
+            let mut collector = Collector::default();
+            store.save_inventory(
+                &collector.discover(config.monitoring.max_processes)?,
+                chrono::Utc::now().timestamp(),
+            )?;
+            let interval = duration(&config.monitoring.interval)?;
+            let discovery_interval = duration(&config.monitoring.discovery_interval)?;
+            let mut last_discovery = Instant::now();
+            let (stop, receiver) = mpsc::channel();
+            ctrlc::set_handler(move || {
+                let _ = stop.send(());
+            })?;
+            let limit = if once { Some(1) } else { iterations };
+            let mut count = 0_u32;
+            loop {
+                let sample = collector.sample(chrono::Utc::now().timestamp());
+                for transition in store.record(&sample, &config)? {
+                    if cli.json {
+                        output(
+                            &serde_json::json!({"transition":transition,"timestamp":sample.timestamp}),
+                            true,
+                        )?;
+                    } else {
+                        println!("{transition}");
+                    }
+                }
+                count = count.saturating_add(1);
+                if limit.is_some_and(|limit| count >= limit) {
+                    break;
+                }
+                match receiver.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if last_discovery.elapsed() >= discovery_interval {
+                    match collector.discover(config.monitoring.max_processes) {
+                        Ok(inventory) => {
+                            store.save_inventory(&inventory, chrono::Utc::now().timestamp())?;
+                        }
+                        Err(_) => eprintln!("Casper discovery is temporarily unavailable"),
+                    }
+                    last_discovery = Instant::now();
+                }
+            }
+        }
+        Command::Config {
+            command: ConfigCommand::Validate,
+        } => {
+            output(
+                &serde_json::json!({"valid":true,"ai_integration":"planned; not active in milestone 1"}),
+                cli.json,
+            )?;
+        }
+        Command::Doctor => {
+            output(
+                &serde_json::json!({
+                    "platform_supported":cfg!(target_os="linux"),
+                    "proc_available":std::path::Path::new("/proc/stat").is_file(),
+                    "state_exists":config.storage.path.join("casper.db").is_file(),
+                    "unprivileged":!rustix::process::getuid().is_root(),
+                    "ai_integration":"not yet active",
+                    "execution_enabled":false,
+                    "public_listener":false
+                }),
+                cli.json,
+            )?;
+        }
+        command => {
+            let store = Store::read_only(&config.storage.path)?;
+            match command {
+                Command::Status | Command::Health => {
+                    let sample = store.latest()?;
+                    let fresh = sample.as_ref().is_some_and(|s| {
+                        let age = chrono::Utc::now().timestamp().saturating_sub(s.timestamp);
+                        age >= 0
+                            && age
+                                <= 2 * duration(&config.monitoring.interval).unwrap().as_secs()
+                                    as i64
+                    });
+                    let incidents = store.incidents(None)?;
+                    let active = incidents.iter().filter(|i| i.status != "resolved").count();
+                    let complete = sample.as_ref().is_some_and(|s| {
+                        ["cpu", "memory", "disk", "inodes"]
+                            .iter()
+                            .all(|m| s.metrics.contains_key(*m))
+                    });
+                    let healthy = fresh && active == 0 && complete;
+                    output(
+                        &serde_json::json!({"healthy":healthy,"sample_fresh":fresh,"active_incidents":active,"sample":sample,"execution_enabled":false,"ai_integration":"not yet active"}),
+                        cli.json,
+                    )?;
+                    if matches!(command, Command::Health) && !healthy {
+                        std::process::exit(2);
+                    }
+                }
+                Command::Inventory => output(&store.inventory()?, cli.json)?,
+                Command::Incidents => output(&store.incidents(None)?, cli.json)?,
+                Command::Incident { id } => {
+                    let incidents = store.incidents(Some(&id))?;
+                    output(incidents.first().context("incident not found")?, cli.json)?;
+                }
+                Command::History { limit } => output(&store.activity(limit as usize)?, cli.json)?,
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}

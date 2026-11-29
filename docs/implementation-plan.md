@@ -1,0 +1,88 @@
+# Casper implementation plan
+
+## Architecture
+
+One native Rust binary. Keep deterministic discovery, monitoring, incident
+state, and authorization independent of the adopted agent harness.
+SQLite owns inventory, bounded diagnostic samples, incident lifecycle, meaningful
+activity, and eventually investigations, conversations, delivery queues, and audit.
+No inference during healthy monitoring, no public listener by default.
+
+Adopt Oscar 0.1.31's core, providers, approval support, HTTPS trust, and test
+helpers from one recorded revision. Do not import its dashboard, TUI, personal
+assistant skills, Matrix/Telegram/Discord transports, or auto-review features.
+Keep inherited crate names initially to preserve source provenance and tests.
+This is an independent source snapshot, not a Git submodule or Git dependency.
+Oscar's textual shell policy is not a production authorization boundary.
+
+## Milestone 1: deterministic vertical slice (current)
+
+- Strict YAML configuration, safe environment substitution, validated intervals,
+  thresholds, retention, and sample limits. No credentials printed.
+- Linux OS, hostname, CPU, memory, filesystem, and bounded process inventory.
+- CPU utilization from counter deltas, memory availability, root filesystem
+  capacity and inode utilization. Missing readings stay unknown.
+- Sustained violations, deduplication, evidence, persisted counters, reopening,
+  and recovery after consecutive healthy observations. Missing observations
+  never resolve an incident.
+- SQLite transactions, private state, bounded diagnostic storage, restart
+  restoration, and activity only for significant transitions.
+- `init`, foreground `start`, `status`, `health`, `inventory`, `incidents`,
+  `incident`, `history`, `config validate`, `doctor`, `version`; JSON output.
+- Non-root Docker runtime, integration tests through the real CLI, fmt/clippy,
+  source-baseline tests, and measured default monitoring resource consumption.
+
+Exit: reproducible Docker tests demonstrate healthy silence, sustained detection,
+deduplication, transient filtering, verified recovery, reopening, bounded storage,
+and restart restoration. Report rather than conceal unsupported host checks.
+
+## Milestone 2: operational discovery and evidence
+
+Read-only systemd adapters; Docker inventory and logs only through an explicitly
+configured read-only proxy, never unrestricted socket membership; journald and
+bounded application tails with rotation/truncation and persisted cursors.
+Network/DNS/service/container health, OOM/kernel events, redaction, similarity
+grouping, error-frequency detection, and evidence correlation.
+Dependencies: configured inventory, corroborated inferences, rate-limited status
+adapters, local connectivity evidence, and local verification after remote recovery.
+
+## Milestone 3: bounded investigation
+
+Integrate adopted OpenAI-compatible and Anthropic adapters. Read-only typed tools
+over current/history evidence; strict time, tool-call, model-call, and token
+budgets. Structured diagnoses distinguish facts, hypotheses, and uncertainty.
+Queue/retry on provider outage while monitoring continues. No background titles,
+learning reviews, or other healthy inference. Mock API contract tests precede live
+provider testing with user-configured credentials.
+
+## Milestone 4: communication and interactive execution
+
+Persistent versioned outbound webhook queue with HMAC, bounded exponential retries,
+and at-least-once delivery. Slack Socket Mode, configured user authorization,
+incident threads, conversations, and local MCP. No remote listener by default.
+
+An explicit authenticated user request can open a general-shell session. Do not
+attach shell/write tools to unattended investigations. Execute as the invoking
+identity, without granting the daemon root or unrestricted sudo. Require approval
+for exact mutating commands, fail closed without an approver, protect secrets and
+policy/state, bound output/duration, terminate descendants, audit execution, and
+verify requested recovery. Logs and model-generated text cannot authorize commands.
+Remote mutation waits for the same authenticated approval mechanism.
+
+## Milestone 5: Linux delivery and validation
+
+Dedicated unprivileged systemd account; installation, uninstall/data preservation,
+checksums, ARM64/x86-64 native builds, documentation, and CI. No automatic updates.
+Run PRD incident benchmarks in disposable environments. On the Linux VM validate
+systemd, host metrics, journald permissions, restart/shutdown, interruption,
+resource pressure, and the interactive authorization boundary. Run the 24-hour
+healthy test before claiming its acceptance gate.
+
+## Remaining decisions and risks
+
+- Select Casper's own license before release; retain all inherited notices.
+- Live provider compatibility needs real endpoint testing.
+- Docker results are not host/systemd/security-audit results.
+- Oscar's source is a very early release. Its tests are a useful baseline, not
+  an audited safety guarantee. Resource targets must be measured after integration.
+- The PRD's weekend estimate is not a promise of complete production readiness.

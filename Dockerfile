@@ -1,0 +1,27 @@
+FROM rust:1.100-slim-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config ca-certificates time && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN rustup component add rustfmt clippy
+COPY . .
+RUN cargo build --locked --release -p casper
+
+FROM build AS test
+RUN cargo fmt -p casper --check && cargo clippy -p casper --all-targets -- -D warnings && cargo test -p casper
+
+# The adopted approval tests compare against a real bash; their table encodes
+# newer bash parsing than Debian bookworm's 5.2.15 and expect dash as `sh`.
+FROM rust:1.100-slim-trixie AS baseline
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential perl dash && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN bash --version | head -n 1 && cargo test --locked -p oscar-core -p oscar-providers -p oscar-approval -p oscar-net -p oscar-testkit
+
+FROM debian:bookworm-slim AS runtime
+RUN groupadd --gid 10001 casper && useradd --uid 10001 --gid 10001 --no-create-home casper \
+    && mkdir -p /var/lib/casper /etc/casper \
+    && chown casper:casper /var/lib/casper && chmod 0700 /var/lib/casper
+COPY --from=build /src/target/release/casper /usr/local/bin/casper
+COPY config.example.yaml /etc/casper/config.yaml
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/casper"]
+CMD ["start"]
