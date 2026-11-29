@@ -59,3 +59,6 @@ The Linux VM will be the host-monitoring validation environment.
     (`CASPER_*`), and home paths (`~/.casper`). Only the ArkHost MIT copyright
     and license text remain, as the license requires. The `vision_analyze`
     approval gate and alias are removed.
+15. Ladybug is a separate, unrelated project. Casper has no Ladybug
+    integration, now or on the roadmap; this supersedes PRD section 17 and
+    the v0.5 roadmap entry. Generic outbound webhooks and MCP stay planned.
