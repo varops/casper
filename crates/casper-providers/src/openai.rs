@@ -187,6 +187,7 @@ pub struct OpenAiCompat {
     /// Ask for a streamed reply (the default); off for servers that only
     /// answer whole (a custom provider with `streaming = false`).
     streaming: bool,
+    replay_retry: bool,
 }
 
 impl OpenAiCompat {
@@ -203,12 +204,20 @@ impl OpenAiCompat {
             reasoning: ReasoningWire::None,
             cache_markers: false,
             streaming: true,
+            replay_retry: true,
         }
     }
 
     /// Stream replies (default), or ask for whole ones.
     pub fn with_streaming(mut self, on: bool) -> Self {
         self.streaming = on;
+        self
+    }
+
+    /// Disable the implicit second request after a reasoning replay refusal.
+    /// Bounded callers account for every HTTP model request themselves.
+    pub fn with_replay_retry(mut self, on: bool) -> Self {
+        self.replay_retry = on;
         self
     }
 
@@ -285,7 +294,8 @@ impl Provider for OpenAiCompat {
         // model that wants none, a local server whose template chokes on it
         // with a 500): once more without it. Not sent there again once the
         // refusal named it, or after the second time it happened.
-        if replayed
+        if self.replay_retry
+            && replayed
             && matches!(
                 response.status(),
                 reqwest::StatusCode::BAD_REQUEST

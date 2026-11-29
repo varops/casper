@@ -6,7 +6,7 @@ COPY . .
 RUN cargo build --locked --release -p casper
 
 FROM build AS test
-RUN cargo fmt -p casper --check && cargo clippy -p casper --all-targets -- -D warnings && cargo test -p casper
+RUN cargo fmt -p casper -p casper-providers --check && cargo clippy -p casper --all-targets -- -D warnings && cargo test -p casper -p casper-providers
 
 # The adopted approval tests compare against a real bash; their table encodes
 # newer bash parsing than Debian bookworm's 5.2.15 and expect dash as `sh`.

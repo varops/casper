@@ -32,6 +32,9 @@ fn network_cli_listener_and_dns_failure_unknown_recovery_and_timeout() {
     config(dir.path(), 100);
     let path = dir.path().join("config.yaml");
     let mut text = fs::read_to_string(&path).unwrap();
+    // Leave room for the 1s resolver timeout inside the consecutive-sample
+    // coverage window, including debug-build scheduling under load.
+    text = text.replace("interval: 1s", "interval: 2s");
     text.push_str("network:\n  dns_names: ['fixture.invalid']\n  dns_timeout: 1s\n");
     fs::write(path, text).unwrap();
     let script = dir.path().join("getent");

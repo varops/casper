@@ -51,20 +51,24 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Group service failures and journal bursts from the same unit under one primary, preserving individual IDs and recovery
 - [ ] Broader causal correlation across kernel, network, dependencies, and services
 
-Latest validation: 29 Casper tests on macOS, 33 on Linux, fmt/clippy clean.
-Both disposable-VM harnesses pass, including real OOM, journal bursts, link
-failure/recovery, DNS failure, schema migration, permissions, and resource gates.
-Backlog draining: 0.77% CPU, 11.88 MiB RSS. Kernel incidents remain open for review;
-there is not yet a manual-resolution command.
+Kernel incidents remain open for review; there is not yet a manual-resolution command.
 
 ## 4. AI investigation (milestone 3)
 
-- [ ] Wire in the OpenAI-compatible and Anthropic providers
-- [ ] Read-only diagnostic tools over current and historical evidence
-- [ ] Time, token, model-call, and tool-call budgets
-- [ ] Structured diagnoses separating facts, hypotheses, and uncertainty
-- [ ] Queue and retry investigations during provider outages
-- [ ] `casper ask` and `casper investigate` commands
+- [x] Wire in the OpenAI-compatible and Anthropic providers (mock HTTP contracts; live endpoints untested)
+- [x] Read-only diagnostic tools over retained current and historical evidence
+- [x] Time, token, model-call, and tool-call budgets
+- [x] Structured diagnoses separating facts, hypotheses, and uncertainty, with checked evidence references
+- [x] Queue and retry investigations during provider outages, persisted across restarts
+- [x] `casper ask`, `investigate`, `investigations`, and `retry-investigations` commands
+- [ ] Live provider testing with user-supplied credentials
+- [ ] Fresh read-only probes during an investigation (currently retained evidence only)
+
+Latest validation: 39 Casper tests on macOS, 47 on Linux plus 161 provider tests,
+fmt/clippy clean. All three disposable-VM harnesses pass. Investigation harness:
+automatic incident queueing, outage retry after restart, slow provider does not
+block polling or shutdown, and idle 0.38% CPU / 7.38 MiB RSS without AI versus
+0.45% CPU / 7.62 MiB RSS with AI configured, with zero healthy inference.
 
 ## 5. Communication and user-requested execution (milestone 4)
 

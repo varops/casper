@@ -7,15 +7,15 @@ AI investigates significant events. Healthy operation is quiet.
 
 This repository is under active development, not a production-ready release.
 The monitoring foundation includes persisted incidents, systemd service checks,
-bounded journal ingestion, and a CLI. AI investigation, Docker/network checks,
-communication, and interactive execution remain in progress.
+bounded journal ingestion, network checks, and bounded AI investigation.
+Docker checks, communication, and interactive execution remain in progress.
 
 ## Safety model
 
 - Unattended monitoring and investigation are read-only and recommendation-only.
 - Explicit user requests may initiate a general-shell agent session. This is a
   separate capability, with authenticated access, approvals, and auditing.
-- The first milestone has **no model-accessible shell or mutation tools**.
+- Investigations have **no model-accessible shell or mutation tools**.
 - The Docker runtime uses an unprivileged account and has no Docker socket access.
 - Recovery requires observed healthy samples; a successful command is not proof.
 
@@ -37,6 +37,26 @@ the host's full resource view. See [the implementation plan](docs/implementation
 The native `start` command requires Linux; other CLI and unit checks run on macOS.
 See [operational collectors](docs/operational-collectors.md) for journal access,
 collection limits, redaction caveats, and the disposable-VM validation harness.
+
+## Investigation
+
+Configure an optional `ai` section using a tool-capable model and an
+OpenAI-compatible or Anthropic endpoint. No inference runs without it.
+See [AI investigation](docs/ai-investigation.md) for configuration, evidence
+privacy, budgets, retry behavior, and limitations.
+
+```sh
+casper ask "Why did the service restart?"
+casper investigate inc_ID
+casper ask "Review recent errors" --queue
+casper investigations
+casper investigations inv_ID
+casper retry-investigations
+```
+
+Use the same `--config` and `--state` as the monitor. New and reopened incidents
+queue automatically when AI is configured. Diagnoses are recommendations,
+not live recovery verification.
 
 ## Requirements and provenance
 

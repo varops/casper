@@ -39,7 +39,7 @@ pub struct Activity {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 fn secure_directory(path: &Path, create: bool) -> Result<()> {
@@ -99,15 +99,31 @@ pub fn monitoring_lock(path: &Path) -> Result<MonitoringLock> {
     Ok(MonitoringLock(file))
 }
 
+pub fn investigation_lock(path: &Path) -> Result<MonitoringLock> {
+    secure_directory(path, true)?;
+    let file = private_file(&path.join("investigation.lock"), true)?;
+    file.try_lock()
+        .context("another Casper investigation is running for this state directory")?;
+    Ok(MonitoringLock(file))
+}
+
 impl Store {
+    /// Take the write lock up front. With the investigation worker writing
+    /// concurrently, a deferred transaction that reads before writing fails
+    /// at once with SQLITE_BUSY instead of waiting on the busy timeout.
+    pub(crate) fn write(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         secure_directory(path, true)?;
         let db = path.join("casper.db");
         private_file(&db, true)?;
         let conn = Connection::open(db)?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 3 {
+        if version > 4 {
             bail!("database schema is newer than this Casper version");
         }
         conn.execute_batch("
@@ -153,6 +169,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS network_state (
               name TEXT PRIMARY KEY, boot_id TEXT NOT NULL, rx TEXT NOT NULL, tx TEXT NOT NULL, last_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS investigations (
+              id TEXT PRIMARY KEY, source_key TEXT UNIQUE, incident_id TEXT,
+              question TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, next_at INTEGER NOT NULL,
+              lease TEXT, result TEXT, error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS investigations_due ON investigations(status,next_at);
         ")?;
         if version < 3 {
             conn.execute_batch("
@@ -166,7 +189,7 @@ impl Store {
                   WHERE json_type(data,'$.services') IS NOT NULL;
             ")?;
         }
-        conn.execute_batch("PRAGMA user_version=3; COMMIT;")?;
+        conn.execute_batch("PRAGMA user_version=4; COMMIT;")?;
         Ok(Self { conn })
     }
 
@@ -184,13 +207,13 @@ impl Store {
             bail!("state database is not a private regular file");
         }
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(Self { conn })
     }
 
     pub fn save_inventory(&mut self, inventory: &Inventory, timestamp: i64) -> Result<bool> {
         let data = serde_json::to_string(inventory)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         let old: Option<String> = tx
             .query_row("SELECT data FROM inventory WHERE id=1", [], |r| r.get(0))
             .optional()?;
@@ -214,7 +237,7 @@ impl Store {
         }
         let interval = duration(&config.monitoring.interval)?.as_secs() as i64;
         let retention = duration(&config.storage.diagnostic_retention)?.as_secs() as i64;
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         let compact = Sample {
             timestamp: sample.timestamp,
             metrics: sample.metrics.clone(),
@@ -392,6 +415,7 @@ impl Store {
             [sample.timestamp.saturating_sub(retention)],
         )?;
         tx.execute("DELETE FROM samples WHERE id NOT IN (SELECT id FROM samples ORDER BY id DESC LIMIT ?1)", [config.storage.max_samples as i64])?;
+        crate::investigation::queue_transitions(&tx, &transitions, config, sample.timestamp)?;
         tx.commit()?;
         Ok(transitions)
     }
@@ -418,7 +442,7 @@ impl Store {
         timestamp: i64,
         config: &Config,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         let mut transitions = Vec::new();
         for entry in &batch.entries {
             let inserted = tx.execute("INSERT OR IGNORE INTO journal_entries(cursor,timestamp_us,priority,unit,message,error_group,source) VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -474,6 +498,7 @@ impl Store {
                 .saturating_mul(1_000_000)],
         )?;
         tx.execute("DELETE FROM journal_entries WHERE id NOT IN (SELECT id FROM journal_entries ORDER BY timestamp_us DESC,id DESC LIMIT ?1)", [config.journal.max_entries as i64])?;
+        crate::investigation::queue_transitions(&tx, &transitions, config, timestamp)?;
         tx.commit()?;
         Ok(transitions)
     }
@@ -559,7 +584,7 @@ impl Store {
     }
 
     pub fn journal_gap(&mut self) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write()?;
         tx.execute("DELETE FROM journal_coverage", [])?;
         tx.execute("DELETE FROM signals WHERE metric LIKE 'journal:%'", [])?;
         tx.commit()?;
@@ -1486,7 +1511,7 @@ mod tests {
             s.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            3
+            4
         );
     }
     #[test]

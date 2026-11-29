@@ -161,6 +161,32 @@ pub struct Ai {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub budgets: InvestigationBudgets,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InvestigationBudgets {
+    pub timeout: String,
+    pub model_calls: u32,
+    pub tool_calls: u32,
+    pub tokens: u32,
+    pub output_tokens: u32,
+    pub attempts: u32,
+}
+
+impl Default for InvestigationBudgets {
+    fn default() -> Self {
+        Self {
+            timeout: "60s".into(),
+            model_calls: 4,
+            tool_calls: 8,
+            tokens: 32000,
+            output_tokens: 2048,
+            attempts: 5,
+        }
+    }
 }
 
 pub fn duration(value: &str) -> Result<Duration> {
@@ -322,10 +348,47 @@ impl Config {
         if self.storage.path.as_os_str().is_empty() {
             bail!("storage path cannot be empty");
         }
-        if let Some(ai) = &self.ai
-            && !["openai-compatible", "anthropic"].contains(&ai.provider.as_str())
-        {
-            bail!("unsupported AI provider");
+        if let Some(ai) = &self.ai {
+            if !["openai-compatible", "anthropic"].contains(&ai.provider.as_str()) {
+                bail!("unsupported AI provider");
+            }
+            if ai
+                .model
+                .as_ref()
+                .is_none_or(|m| m.trim().is_empty() || m.len() > 256)
+            {
+                bail!("AI requires an explicit model");
+            }
+            if ai.provider == "anthropic" && ai.api_key.as_ref().is_none_or(|k| k.is_empty()) {
+                bail!("Anthropic requires an API key");
+            }
+            if let Some(base) = &ai.base_url {
+                let url =
+                    url::Url::parse(base).map_err(|_| anyhow::anyhow!("invalid AI base URL"))?;
+                let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+                if url.host_str().is_none()
+                    || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    bail!(
+                        "AI base URL requires HTTPS (HTTP only on loopback), without credentials, query or fragment"
+                    );
+                }
+            }
+            let b = &ai.budgets;
+            if duration(&b.timeout)? > Duration::from_secs(300)
+                || !(1..=8).contains(&b.model_calls)
+                || !(0..=32).contains(&b.tool_calls)
+                || !(4096..=128000).contains(&b.tokens)
+                || !(256..=8192).contains(&b.output_tokens)
+                || b.output_tokens >= b.tokens
+                || !(1..=10).contains(&b.attempts)
+            {
+                bail!("invalid investigation budgets");
+            }
         }
         Ok(())
     }
@@ -364,5 +427,20 @@ mod tests {
         assert_eq!(v.as_str().unwrap(), std::env::var("PATH").unwrap());
         assert!(Config::parse("storage:\n  path: ${CASPER_TEST_MISSING_7A721}").is_err());
         assert!(Config::parse("storage:\n  path: '${BROKEN'").is_err());
+    }
+    #[test]
+    fn ai_configuration_is_explicit_and_bounded() {
+        for text in [
+            "ai:\n  provider: openai-compatible",
+            "ai:\n  provider: anthropic\n  model: fixture",
+            "ai:\n  provider: openai-compatible\n  model: fixture\n  base_url: http://example.com",
+            "ai:\n  provider: openai-compatible\n  model: fixture\n  base_url: https://user:pass@example.com",
+            "ai:\n  provider: openai-compatible\n  model: fixture\n  budgets:\n    model_calls: 9",
+            "ai:\n  provider: openai-compatible\n  model: fixture\n  budgets:\n    attempts: 0",
+            "ai:\n  provider: openai-compatible\n  model: fixture\n  budgets:\n    timeout: 301s",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        assert!(Config::parse("ai:\n  provider: openai-compatible\n  model: fixture\n  base_url: http://127.0.0.1:1234/v1").is_ok());
     }
 }

@@ -336,6 +336,10 @@ fn patterns() -> &'static (Regex, Regex, Regex, Regex) {
 }
 
 pub fn redact(text: &str) -> String {
+    redact_text(text).chars().take(2048).collect()
+}
+
+pub(crate) fn redact_text(text: &str) -> String {
     let (credentials, auth, tokens, _) = patterns();
     // Multi-line secrets and binary messages are not useful diagnostic summaries.
     if text.contains("PRIVATE KEY") {
@@ -346,7 +350,6 @@ pub fn redact(text: &str) -> String {
     let text = tokens.replace_all(&text, "[REDACTED]");
     text.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .take(2048)
         .collect()
 }
 

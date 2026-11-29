@@ -1,4 +1,4 @@
-# Milestone 1 runs without inference. AI adapters are integrated in milestone 3.
+# Monitoring runs without inference unless AI is explicitly configured.
 monitoring:
   interval: 30s
   discovery_interval: 1h
@@ -32,3 +32,18 @@ network:
   # Opt-in names are checked through the host's resolver; no external probes by default.
   dns_names: []
   dns_timeout: 2s
+
+# Optional: sends retained, best-effort redacted diagnostic evidence to this
+# provider for incidents and explicit questions. Use your own model and key.
+# ai:
+#   provider: openai-compatible   # or anthropic
+#   model: your-tool-capable-model
+#   base_url: https://api.openai.com/v1
+#   api_key: ${CASPER_API_KEY}
+#   budgets:
+#     timeout: 60s
+#     model_calls: 4
+#     tool_calls: 8
+#     tokens: 32000
+#     output_tokens: 2048
+#     attempts: 5

@@ -64,6 +64,29 @@ enum Command {
         #[arg(long, conflicts_with = "errors")]
         groups: bool,
     },
+    /// Ask a read-only operational question. Outages leave a persisted retry.
+    Ask {
+        question: String,
+        #[arg(long)]
+        queue: bool,
+    },
+    /// Investigate a retained incident by ID.
+    Investigate {
+        id: String,
+        #[arg(long)]
+        queue: bool,
+    },
+    /// List persisted investigations, or show one result.
+    Investigations {
+        id: Option<String>,
+        #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
+    /// Process due queued investigations without starting monitoring.
+    RetryInvestigations {
+        #[arg(long, default_value="1", value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -134,6 +157,7 @@ fn main() -> Result<()> {
             }
             let _lock = monitoring_lock(&config.storage.path)?;
             let mut store = Store::open(&config.storage.path)?;
+            let _investigations = casper::investigation::Worker::start(&config);
             let mut collector = Collector::default();
             store.save_inventory(
                 &collector.discover(config.monitoring.max_processes)?,
@@ -247,7 +271,7 @@ fn main() -> Result<()> {
             command: ConfigCommand::Validate,
         } => {
             output(
-                &serde_json::json!({"valid":true,"ai_integration":"planned; not active in milestone 1"}),
+                &serde_json::json!({"valid":true,"ai_configured":config.ai.is_some()}),
                 cli.json,
             )?;
         }
@@ -258,12 +282,52 @@ fn main() -> Result<()> {
                     "proc_available":std::path::Path::new("/proc/stat").is_file(),
                     "state_exists":config.storage.path.join("casper.db").is_file(),
                     "unprivileged":!rustix::process::getuid().is_root(),
-                    "ai_integration":"not yet active",
+                    "ai_configured":config.ai.is_some(),
                     "execution_enabled":false,
                     "public_listener":false
                 }),
                 cli.json,
             )?;
+        }
+        Command::Ask { question, queue } => {
+            investigate(&config, &question, None, queue, cli.json)?;
+        }
+        Command::Investigate { id, queue } => {
+            investigate(
+                &config,
+                "Investigate this incident using retained evidence.",
+                Some(&id),
+                queue,
+                cli.json,
+            )?;
+        }
+        Command::RetryInvestigations { limit } => {
+            let ai = config.ai.as_ref().context("AI is not configured")?;
+            let _lock = casper::store::investigation_lock(&config.storage.path)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let provider = casper::investigation::provider(ai);
+                for _ in 0..limit {
+                    let mut store = Store::open(&config.storage.path)?;
+                    let Some(claimed) = store.claim_investigation(None, ai)? else {
+                        break;
+                    };
+                    casper::investigation::process_claimed(
+                        provider.as_ref(),
+                        ai,
+                        &claimed,
+                        &config.storage.path,
+                    )
+                    .await?;
+                    output(
+                        &store.investigations(Some(&claimed.job.id), 1)?[0],
+                        cli.json,
+                    )?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
         }
         command => {
             let store = Store::read_only(&config.storage.path)?;
@@ -287,7 +351,7 @@ fn main() -> Result<()> {
                     });
                     let healthy = fresh && active == 0 && complete;
                     output(
-                        &serde_json::json!({"healthy":healthy,"sample_fresh":fresh,"active_incidents":active,"sample":sample,"execution_enabled":false,"ai_integration":"not yet active"}),
+                        &serde_json::json!({"healthy":healthy,"sample_fresh":fresh,"active_incidents":active,"sample":sample,"execution_enabled":false,"ai_configured":config.ai.is_some()}),
                         cli.json,
                     )?;
                     if matches!(command, Command::Health) && !healthy {
@@ -295,6 +359,14 @@ fn main() -> Result<()> {
                     }
                 }
                 Command::Inventory => output(&store.inventory()?, cli.json)?,
+                Command::Investigations { id, limit } => {
+                    let jobs = store.investigations(id.as_deref(), limit)?;
+                    if id.is_some() {
+                        output(jobs.first().context("investigation not found")?, cli.json)?;
+                    } else {
+                        output(&jobs, cli.json)?;
+                    }
+                }
                 Command::Incidents => output(&store.grouped_incidents()?, cli.json)?,
                 Command::Incident { id } => {
                     let incidents = store.incidents(Some(&id))?;
@@ -317,4 +389,35 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn investigate(
+    config: &Config,
+    question: &str,
+    incident: Option<&str>,
+    queue: bool,
+    json: bool,
+) -> Result<()> {
+    let ai = config.ai.as_ref().context("AI is not configured")?;
+    let mut store = Store::open(&config.storage.path)?;
+    let id = store.enqueue_investigation(question, incident, ai)?;
+    if !queue && let Ok(_lock) = casper::store::investigation_lock(&config.storage.path) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let provider = casper::investigation::provider(ai);
+            if let Some(claimed) = store.claim_investigation(Some(&id), ai)? {
+                casper::investigation::process_claimed(
+                    provider.as_ref(),
+                    ai,
+                    &claimed,
+                    &config.storage.path,
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+    }
+    output(&store.investigations(Some(&id), 1)?[0], json)
 }

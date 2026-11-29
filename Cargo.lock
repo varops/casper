@@ -152,6 +152,9 @@ name = "casper"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "casper-core",
+ "casper-providers",
  "chrono",
  "clap",
  "ctrlc",
@@ -162,6 +165,8 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
+ "tokio",
+ "url",
  "uuid",
 ]
 

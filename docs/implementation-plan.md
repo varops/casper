@@ -52,7 +52,7 @@ operational snapshots. Broader causal correlation, containers, application-file
 rotation, and external dependencies are still pending. See
 [operational collectors](operational-collectors.md) for coverage and limits.
 
-## Milestone 3: bounded investigation
+## Milestone 3: bounded investigation (implemented)
 
 Integrate adopted OpenAI-compatible and Anthropic adapters. Read-only typed tools
 over current/history evidence; strict time, tool-call, model-call, and token
@@ -60,6 +60,9 @@ budgets. Structured diagnoses distinguish facts, hypotheses, and uncertainty.
 Queue/retry on provider outage while monitoring continues. No background titles,
 learning reviews, or other healthy inference. Mock API contract tests precede live
 provider testing with user-configured credentials.
+
+Implemented as described in [AI investigation](ai-investigation.md). Live provider
+compatibility and fresh probes during investigation remain open.
 
 ## Milestone 4: communication and interactive execution
 
