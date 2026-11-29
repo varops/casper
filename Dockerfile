@@ -14,7 +14,7 @@ FROM rust:1.100-slim-trixie AS baseline
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential perl dash && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN bash --version | head -n 1 && cargo test --locked -p oscar-core -p oscar-providers -p oscar-approval -p oscar-net -p oscar-testkit
+RUN bash --version | head -n 1 && cargo test --locked --no-fail-fast -p casper-core -p casper-providers -p casper-approval -p casper-net -p casper-testkit
 
 FROM debian:bookworm-slim AS runtime
 RUN groupadd --gid 10001 casper && useradd --uid 10001 --gid 10001 --no-create-home casper \

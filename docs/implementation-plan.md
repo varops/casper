@@ -8,12 +8,11 @@ SQLite owns inventory, bounded diagnostic samples, incident lifecycle, meaningfu
 activity, and eventually investigations, conversations, delivery queues, and audit.
 No inference during healthy monitoring, no public listener by default.
 
-Adopt Oscar 0.1.31's core, providers, approval support, HTTPS trust, and test
-helpers from one recorded revision. Do not import its dashboard, TUI, personal
+Adopt the harness's core, providers, approval support, HTTPS trust, and test
+helpers as the `casper-*` crates. Do not import its dashboard, TUI, personal
 assistant skills, Matrix/Telegram/Discord transports, or auto-review features.
-Keep inherited crate names initially to preserve source provenance and tests.
 This is an independent source snapshot, not a Git submodule or Git dependency.
-Oscar's textual shell policy is not a production authorization boundary.
+The inherited textual shell policy is not a production authorization boundary.
 
 ## Milestone 1: deterministic vertical slice (current)
 
@@ -80,9 +79,9 @@ healthy test before claiming its acceptance gate.
 
 ## Remaining decisions and risks
 
-- Select Casper's own license before release; retain all inherited notices.
+- Retain the inherited MIT notice (LICENSE-MIT) in every distribution.
 - Live provider compatibility needs real endpoint testing.
 - Docker results are not host/systemd/security-audit results.
-- Oscar's source is a very early release. Its tests are a useful baseline, not
+- The harness source is a very early release. Its tests are a useful baseline, not
   an audited safety guarantee. Resource targets must be measured after integration.
 - The PRD's weekend estimate is not a promise of complete production readiness.

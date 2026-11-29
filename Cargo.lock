@@ -166,6 +166,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "casper-approval"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "casper-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "casper-approval",
+ "casper-providers",
+ "casper-testkit",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "casper-net"
+version = "0.1.0"
+dependencies = [
+ "casper-testkit",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
+name = "casper-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "casper-core",
+ "casper-net",
+ "casper-testkit",
+ "chrono",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hmac",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "casper-testkit"
+version = "0.1.0"
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -925,72 +991,6 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
-
-[[package]]
-name = "oscar-approval"
-version = "0.1.31"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "oscar-core"
-version = "0.1.31"
-dependencies = [
- "async-trait",
- "futures-util",
- "oscar-approval",
- "oscar-providers",
- "oscar-testkit",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "oscar-net"
-version = "0.1.31"
-dependencies = [
- "oscar-testkit",
- "reqwest",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
-]
-
-[[package]]
-name = "oscar-providers"
-version = "0.1.31"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "getrandom 0.4.3",
- "hmac",
- "oscar-core",
- "oscar-net",
- "oscar-testkit",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "oscar-testkit"
-version = "0.1.31"
 
 [[package]]
 name = "percent-encoding"

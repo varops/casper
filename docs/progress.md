@@ -10,17 +10,18 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Create the private repository `varops/casper`
 - [x] Store the original PRD, decisions, and implementation plan in `docs/`
 - [x] Make the initial commit and push
-- [x] Choose Casper's own licence: Apache-2.0 (inherited Oscar code keeps its MIT notice)
+- [x] Choose Casper's own licence: Apache-2.0 (derived harness crates keep their MIT notice in LICENSE-MIT); copyright VarOps LLC
 
-## 1. Adopt Oscar as the starting point
+## 1. Adopt an existing agent harness as the starting point
 
-- [x] Review Oscar's source, licence, and fit
-- [x] Copy Oscar 0.1.31's core, providers, approval, net, and testkit crates into `vendor/oscar/` (pinned revision, MIT notices kept)
-- [x] Run Oscar's own test suite in Docker (551 tests pass on Debian trixie)
-- [ ] Rename the adopted crates from `oscar-*` to `casper-*`
-- [x] Decide which Oscar features to keep (see decisions 8–11)
-- [x] Remove `moa`, `side`, `verify`, `memory_provider`, `vision`, and project-file loading (517 remaining Oscar tests pass on Debian trixie)
-- [ ] Bring in `oscar-state`, `oscar-gateway`, `oscar-cron`, and `oscar-tools`
+- [x] Review the harness source, licence, and fit
+- [x] Copy its core, providers, approval, net, and testkit crates (MIT notice kept)
+- [x] Run the harness's own test suite in Docker (551 tests pass on Debian trixie)
+- [x] Rename the adopted crates to `casper-*` under `crates/` and remove the upstream name everywhere (decision 14)
+- [x] Decide which harness features to keep (see decisions 8–11)
+- [x] Remove `moa`, `side`, `verify`, `memory_provider`, `vision`, and project-file loading (512 remaining harness tests pass on Debian trixie)
+- [x] Remove the leftover `vision_analyze` approval gate and alias
+- [ ] Bring in the harness's state, gateway, cron, and tools crates
 - [ ] Generate Casper's own third-party notices for the shipped binary
 
 ## 2. Monitoring foundation (milestone 1)

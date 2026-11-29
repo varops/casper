@@ -1,9 +1,8 @@
 Casper
-Copyright 2026 The Casper Authors
+Copyright 2026 VarOps LLC
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This product includes software adapted from Oscar
-(https://gitlab.com/ArkHost/oscar-agent), Copyright (c) 2026 ArkHost,
-licensed under the MIT License. The adopted source, its original license
-text, and a list of Casper's modifications are in vendor/oscar/.
+The crates casper-core, casper-providers, casper-approval, casper-net, and
+casper-testkit are derived from software Copyright (c) 2026 ArkHost, licensed
+under the MIT License. The full license text is in LICENSE-MIT.

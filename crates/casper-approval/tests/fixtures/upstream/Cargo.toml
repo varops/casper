@@ -1,0 +1,119 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/casper-core",
+    "crates/casper-providers",
+    "crates/casper-state",
+    "crates/casper-tools",
+    "crates/casper-approval",
+    "crates/casper-harness",
+    "crates/casper-mcp",
+    "crates/casper-skills",
+    "crates/casper-learn",
+    "crates/casper-gateway",
+    "crates/casper-matrix",
+    "crates/casper-telegram",
+    "crates/casper-discord",
+    "crates/casper-cli",
+    "crates/casper-lua",
+    "crates/casper-tui",
+    "crates/casper-browser",
+    "crates/casper-vault",
+    "crates/casper-api",
+    "crates/casper-acp",
+    "crates/casper-cron",
+    "crates/casper-plugins",
+    "crates/casper-dashboard",
+    "crates/casper-testkit",
+    "crates/casper-net",
+]
+
+[workspace.package]
+version = "0.1.31"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+
+[workspace.dependencies]
+casper-core = { path = "crates/casper-core" }
+casper-providers = { path = "crates/casper-providers" }
+casper-state = { path = "crates/casper-state" }
+casper-tools = { path = "crates/casper-tools" }
+casper-approval = { path = "crates/casper-approval" }
+casper-harness = { path = "crates/casper-harness" }
+casper-mcp = { path = "crates/casper-mcp" }
+casper-skills = { path = "crates/casper-skills" }
+casper-learn = { path = "crates/casper-learn" }
+casper-gateway = { path = "crates/casper-gateway" }
+casper-matrix = { path = "crates/casper-matrix" }
+casper-telegram = { path = "crates/casper-telegram" }
+casper-discord = { path = "crates/casper-discord" }
+casper-lua = { path = "crates/casper-lua" }
+casper-tui = { path = "crates/casper-tui" }
+casper-browser = { path = "crates/casper-browser" }
+casper-vault = { path = "crates/casper-vault" }
+casper-api = { path = "crates/casper-api" }
+casper-acp = { path = "crates/casper-acp" }
+casper-cron = { path = "crates/casper-cron" }
+casper-plugins = { path = "crates/casper-plugins" }
+casper-dashboard = { path = "crates/casper-dashboard" }
+casper-testkit = { path = "crates/casper-testkit" }
+casper-net = { path = "crates/casper-net" }
+
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+rusqlite = { version = "0.40", features = ["bundled", "chrono", "serde_json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "time", "sync", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+# Debug builds: line numbers for Casper's own crates (enough for backtraces),
+# no debug info for dependencies. Full debug info made target/ tens of GiB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The vault stretches a passphrase with 600,000 PBKDF2 rounds, which takes
+# tens of seconds unoptimised; its hashing is optimised in debug builds too.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.casper-vault]
+opt-level = 3
+
+# Dashboard passwords are Argon2id (19 MiB, two passes): optimised in
+# debug builds too, or every sign-in in a test takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

@@ -43,13 +43,12 @@ collection limits, redaction caveats, and the disposable-VM validation harness.
 - [Original uploaded PRD](docs/product-requirements-original.md), preserved verbatim.
 - [Confirmed decisions](docs/decisions.md), which supersede conflicting proposals.
 - [Progress checklist](docs/progress.md).
-- [Oscar source provenance](vendor/oscar/SOURCE.md).
 
-Oscar's selected Rust crates are an independently maintained starting point,
-not a runtime dependency on an upstream checkout or service. Required notices
-remain in `vendor/oscar/`.
+The `casper-*` harness crates began as an MIT-licensed open-source agent
+harness. They are maintained independently here, not tracked from upstream.
 
 ## License
 
-Casper is licensed under the [Apache License 2.0](LICENSE). Code adopted from
-Oscar keeps its MIT license; see [NOTICE](NOTICE) and `vendor/oscar/`.
+Casper is licensed under the [Apache License 2.0](LICENSE), copyright VarOps
+LLC. The derived harness crates keep their MIT license; see [NOTICE](NOTICE)
+and [LICENSE-MIT](LICENSE-MIT).

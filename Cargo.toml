@@ -1,22 +1,23 @@
 [workspace]
 resolver = "2"
-members = ["crates/casper", "vendor/oscar/crates/*"]
+members = ["crates/*"]
 default-members = ["crates/casper"]
 
-# This license applies to the inherited Oscar crates only. Casper's own
-# package is Apache-2.0 (see crates/casper/Cargo.toml and LICENSE).
+# The derived harness crates (casper-core, -providers, -approval, -net,
+# -testkit) keep the MIT license in LICENSE-MIT. The `casper` package is
+# Apache-2.0 (see crates/casper/Cargo.toml and LICENSE).
 [workspace.package]
-version = "0.1.31"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
 
 [workspace.dependencies]
-oscar-core = { path = "vendor/oscar/crates/oscar-core" }
-oscar-providers = { path = "vendor/oscar/crates/oscar-providers" }
-oscar-approval = { path = "vendor/oscar/crates/oscar-approval" }
-oscar-net = { path = "vendor/oscar/crates/oscar-net" }
-oscar-testkit = { path = "vendor/oscar/crates/oscar-testkit" }
+casper-core = { path = "crates/casper-core" }
+casper-providers = { path = "crates/casper-providers" }
+casper-approval = { path = "crates/casper-approval" }
+casper-net = { path = "crates/casper-net" }
+casper-testkit = { path = "crates/casper-testkit" }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
