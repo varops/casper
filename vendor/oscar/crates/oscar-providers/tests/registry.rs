@@ -575,18 +575,6 @@ async fn image_input_comes_from_the_catalogue_modalities_and_is_cached() {
 }
 
 #[test]
-fn the_family_rule_knows_only_the_well_known() {
-    use oscar_providers::vision_rule;
-    assert_eq!(vision_rule("anthropic/claude-sonnet-4.6"), Some(true));
-    assert_eq!(vision_rule("gpt-4o-mini"), Some(true));
-    assert_eq!(vision_rule("qwen2.5-vl-72b"), Some(true));
-    assert_eq!(vision_rule("gpt-3.5-turbo"), Some(false));
-    assert_eq!(vision_rule("deepseek/deepseek-r1"), Some(false));
-    assert_eq!(vision_rule("glm-5.3"), None);
-    assert_eq!(vision_rule("kimi-k3"), None);
-}
-
-#[test]
 fn a_model_name_with_a_multi_byte_character_is_kept() {
     for id in ProviderId::ALL {
         for model in ["opencode-gé/x", "é", "日本/model", "opencodé", "models/é"] {

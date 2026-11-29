@@ -16,7 +16,6 @@ pub mod cost;
 pub mod gate;
 pub mod history;
 pub mod identity;
-pub mod memory_provider;
 pub mod message;
 pub mod mime;
 pub mod observe;
@@ -25,13 +24,10 @@ pub mod provider;
 pub mod schema;
 pub mod secret;
 pub mod secret_prompt;
-pub mod side;
 pub mod stall;
 pub mod task;
 pub mod tool;
 pub mod tool_search;
-pub mod verify;
-pub mod vision;
 pub mod website;
 
 pub use agent::{
@@ -57,14 +53,10 @@ pub use gate::{Gated, Rejection};
 pub use history::{
     INTERRUPTED_TOOL_RESULT, MissingResults, missing_tool_results, with_interrupted_results,
 };
-pub use identity::{
-    ContextFile, DEFAULT_SOUL, Discovery, Soul, context_cap, render_context, workspace_context,
-    workspace_context_capped,
-};
-pub use memory_provider::{MemoryProvider, Recall};
+pub use identity::PERSONA;
 pub use message::{
-    Attachment, CHAT_REASONING_API, ImagePart, Message, PREFIX_BOUND_APIS, ProviderItems, Role,
-    StopReason, ToolCall, Usage,
+    Attachment, CHAT_REASONING_API, Message, PREFIX_BOUND_APIS, ProviderItems, Role, StopReason,
+    ToolCall, Usage,
 };
 pub use observe::{Observer, TurnEnd};
 pub use oscar_approval::{Gate, PathGuard, Prompt as ApprovalPrompt, Reason as DenyReason};
@@ -86,4 +78,3 @@ pub use tool::{
     ToolSpec, Toolbox,
 };
 pub use tool_search::{CORE_TOOLS, TOOL_SEARCH, ToolSearch};
-pub use vision::{MAX_IMAGES_IN_CONTEXT, Vision, shape_images};

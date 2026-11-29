@@ -1,5 +1,5 @@
 use crate::compress::{self, CompressionPolicy};
-use crate::message::{Attachment, ImagePart, Message, Role, StopReason, ToolCall, Usage};
+use crate::message::{Attachment, Message, Role, StopReason, ToolCall, Usage};
 use crate::provider::{
     CacheTtl, Completion, CompletionRequest, DEFAULT_MAX_OUTPUT_TOKENS, Delta, Provider,
     ProviderError, ReasoningEffort,
@@ -162,21 +162,6 @@ pub enum AgentEvent {
         used: usize,
         max: usize,
         stopped: bool,
-    },
-    /// The memory provider recalled context for this turn.
-    MemoryRecalled {
-        provider: String,
-        items: usize,
-    },
-    /// The memory provider failed or timed out; the turn went ahead without it.
-    MemoryError {
-        provider: String,
-        error: String,
-    },
-    /// The provider refused the images in a request. The request was sent
-    /// again without them, and images stay off for the rest of the run.
-    ImagesRefused {
-        error: String,
     },
     /// A tool produced a file for the user (spoken audio).
     Attachment {
@@ -406,10 +391,6 @@ pub struct LoopPolicy {
     /// Nudge a model that says it is about to act but makes no call, once
     /// per turn (never when it asked the user something).
     pub intent_nudge: bool,
-    /// Ask a model that edited code files and ran no test or build after
-    /// the last edit to verify before it finishes, once per turn
-    /// (`verify_on_stop`, off by default; see [`crate::verify`]).
-    pub verify_on_stop: bool,
 }
 
 impl Default for LoopPolicy {
@@ -420,7 +401,6 @@ impl Default for LoopPolicy {
             watchdog: None,
             recovery: Vec::new(),
             intent_nudge: true,
-            verify_on_stop: false,
         }
     }
 }
@@ -470,12 +450,9 @@ pub struct Agent<P, B, A> {
     /// Told the context window learned from a provider's "too long" answer,
     /// so it can be kept for later agents (a gateway builds one per message).
     window_learned: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
-    memory: Option<std::sync::Arc<dyn crate::memory_provider::MemoryProvider>>,
     /// The provider's name as the user knows it (e.g. `opencode-go`), told to
     /// the model with the model id.
     provider_label: Option<String>,
-    /// Saves to the memory provider still in flight.
-    memory_saves: Vec<tokio::task::JoinHandle<()>>,
     /// Told when a conversation starts and about each turn (hooks).
     observer: Option<std::sync::Arc<dyn crate::observe::Observer>>,
     call: CallSettings,
@@ -498,9 +475,6 @@ pub struct Agent<P, B, A> {
     control: crate::control::TurnControl,
     /// Repeats, parallel calls, the watchdog, recovery and nudges.
     policy: LoopPolicy,
-    /// Context files of subdirectories the tools reach into, added to the
-    /// first result that touches each (see [`crate::identity::Discovery`]).
-    discovery: Option<crate::identity::Discovery>,
     /// Added to the system prompt of every request and never recorded
     /// (`--system-ephemeral`, `ephemeral_system_prompt`).
     ephemeral_system: Option<String>,
@@ -510,13 +484,7 @@ pub struct Agent<P, B, A> {
     /// Compact the conversation before the next turn's first request (a
     /// session resumed after `idle_compact_after_seconds`).
     idle_compact: bool,
-    /// This turn edited a code file and ran nothing that checks it since
-    /// (`verify_on_stop`).
-    unverified: std::sync::atomic::AtomicBool,
 }
-
-/// How long a recall may hold up the start of a turn.
-const PREFETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Asked of the model after a reply was cut off at the output limit.
 const CONTINUE_NUDGE: &str = "[Your reply was cut off at the output limit. Continue exactly \
@@ -553,9 +521,7 @@ where
             compression: None,
             conversation: None,
             window_learned: None,
-            memory: None,
             provider_label: None,
-            memory_saves: Vec::new(),
             observer: None,
             call: CallSettings::default(),
             summarizer: None,
@@ -565,11 +531,9 @@ where
             manual_keep: None,
             control: crate::control::TurnControl::new(),
             policy: LoopPolicy::default(),
-            discovery: None,
             ephemeral_system: None,
             prefill: Vec::new(),
             idle_compact: false,
-            unverified: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -582,13 +546,6 @@ where
 
     pub fn loop_policy(&self) -> &LoopPolicy {
         &self.policy
-    }
-
-    /// Add the context file (`AGENTS.md`, `CLAUDE.md`, …) of each
-    /// subdirectory the tools first reach into to that call's result.
-    pub fn with_context_discovery(mut self, discovery: crate::identity::Discovery) -> Self {
-        self.discovery = Some(discovery);
-        self
     }
 
     /// Steer this agent's turns through `control` (a surface keeps a clone
@@ -688,41 +645,6 @@ where
             self.system.trim_end(),
             self.model
         )
-    }
-
-    /// Wait (at most `limit`) for saves to the memory provider that are still
-    /// running. A one-shot process calls this before it exits, or the last
-    /// exchange would be lost; long-running ones need not.
-    pub async fn settle_memory(&mut self, limit: std::time::Duration) {
-        let pending = std::mem::take(&mut self.memory_saves);
-        let _ = tokio::time::timeout(limit, async {
-            for save in pending {
-                let _ = save.await;
-            }
-        })
-        .await;
-    }
-
-    /// The conversation ends: the memory provider gets all of it for a last
-    /// look (waiting at most `limit`), then pending saves are settled.
-    pub async fn end_memory_session(&mut self, limit: std::time::Duration) {
-        if let Some(memory) = self.memory.clone() {
-            let session = self.conversation.clone();
-            let _ =
-                tokio::time::timeout(limit, memory.end_session(&self.history, session.as_deref()))
-                    .await;
-        }
-        self.settle_memory(limit).await;
-    }
-
-    /// Use an external memory provider: recall before each turn, save the
-    /// exchange after it. See [`crate::memory_provider`].
-    pub fn with_memory(
-        mut self,
-        provider: std::sync::Arc<dyn crate::memory_provider::MemoryProvider>,
-    ) -> Self {
-        self.memory = Some(provider);
-        self
     }
 
     /// Called with the window learned from a provider's "too long" answer.
@@ -868,21 +790,10 @@ where
         input: &str,
         events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<RunOutcome, AgentError> {
-        self.run_with(input, Vec::new(), events).await
+        self.run_with_context(input, None, events).await
     }
 
-    /// [`Agent::run`] with images attached to the user's message (a picture
-    /// sent in chat, `/image` in the terminal).
-    pub async fn run_with(
-        &mut self,
-        input: &str,
-        images: Vec<ImagePart>,
-        events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<RunOutcome, AgentError> {
-        self.run_with_context(input, None, images, events).await
-    }
-
-    /// [`Agent::run_with`] with extra context for the model (files the user
+    /// [`Agent::run`] with extra context for the model (files the user
     /// referenced with `@path`). The context rides on the user message the
     /// model sees; the recorded message stays exactly what the user typed.
     /// Hooks (an observer) see the turn start and end.
@@ -890,11 +801,10 @@ where
         &mut self,
         input: &str,
         context: Option<&str>,
-        images: Vec<ImagePart>,
         events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<RunOutcome, AgentError> {
         let Some(observer) = self.observer.clone() else {
-            return self.turn(input, context, images, events).await;
+            return self.turn(input, context, events).await;
         };
         let session = self.conversation.clone();
         // No history: this is the conversation's first turn (every turn
@@ -903,7 +813,7 @@ where
             observer.session_start(session.as_deref()).await;
         }
         observer.turn_start(session.as_deref(), input).await;
-        let result = self.turn(input, context, images, events).await;
+        let result = self.turn(input, context, events).await;
         let end = match &result {
             Ok(outcome) => crate::observe::TurnEnd {
                 ok: true,
@@ -930,7 +840,6 @@ where
         &mut self,
         input: &str,
         context: Option<&str>,
-        images: Vec<ImagePart>,
         events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<RunOutcome, AgentError> {
         // Every run of the main agent is a new turn: tools that act once per
@@ -944,14 +853,9 @@ where
         // not the user's.
         if self.ctx.depth == 0 {
             self.ctx.request = Some(Arc::from(input));
-            // The user's pictures of this turn, for helpers asked to see them.
-            self.ctx.images = Arc::new(images.clone());
         }
         // A summariser that failed last turn gets another chance.
         self.summary_failed = false;
-        // Verify-on-stop looks at this turn's calls only.
-        self.unverified
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         // The turn runs until this is dropped, whichever way it ends; the
         // main agent's own calls can see it (a foreground command steps
         // aside on a redirect).
@@ -961,64 +865,20 @@ where
             self.ctx.control = Some(control.clone());
         }
 
-        // A model nobody vouched for that already refused images in this
-        // process is not asked again.
-        let vision_key = format!("{}/{}", self.provider.name(), self.model);
-        if self.ctx.vision == crate::vision::Vision::Unknown
-            && crate::vision::has_refused(&vision_key)
-        {
-            self.ctx.vision = crate::vision::Vision::No;
-        }
-
-        // Recalled memories ride on the user message the model sees; the
+        // Extra context rides on the user message the model sees; the
         // recorded message stays exactly what the user typed.
         let mut sent = match context.map(str::trim).filter(|c| !c.is_empty()) {
             Some(context) => format!("{input}\n\n{context}"),
             None => input.to_string(),
         };
-        if let Some(memory) = &self.memory
-            && !crate::memory_provider::is_trivial_prompt(input)
-        {
-            let provider = memory.name().to_string();
-            match tokio::time::timeout(
-                PREFETCH_TIMEOUT,
-                memory.prefetch(input, self.conversation.as_deref()),
-            )
-            .await
-            {
-                Ok(Ok(recall)) if !recall.text.trim().is_empty() => {
-                    send(
-                        &events,
-                        AgentEvent::MemoryRecalled {
-                            provider,
-                            items: recall.items,
-                        },
-                    );
-                    sent = format!(
-                        "{sent}\n\n{}",
-                        crate::memory_provider::memory_context_block(&recall.text)
-                    );
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => send(&events, AgentEvent::MemoryError { provider, error }),
-                Err(_) => send(
-                    &events,
-                    AgentEvent::MemoryError {
-                        provider,
-                        error: format!("recall timed out after {}s", PREFETCH_TIMEOUT.as_secs()),
-                    },
-                ),
-            }
-        }
         // Notes that came while the agent was idle (a background process
         // finished) go with this message.
         let notes = control.take_notes();
         if !notes.is_empty() {
             sent = format!("{sent}\n\n{}", crate::control::notes_message(&notes));
         }
-        self.history
-            .push(Message::user(sent).with_images(images.clone()));
-        self.record(&Message::user(input).with_images(images));
+        self.history.push(Message::user(sent));
+        self.record(&Message::user(input));
         let mut usage = Usage::default();
         let mut attachments: Vec<Attachment> = Vec::new();
         let mut guard = Guard::default();
@@ -1027,7 +887,6 @@ where
         let turn = Turn {
             id: crate::provider::next_turn(),
             said: Default::default(),
-            vision_key,
             streamed: Default::default(),
         };
         // With a limit, the model is told to wrap up near its end, once.
@@ -1042,8 +901,6 @@ where
         // the answer the model gave before it.
         let mut nudged = false;
         let mut pending_nudge: Option<(Message, String)> = None;
-        // The verify-on-stop nudge, at most once a turn too.
-        let mut verify_nudged = false;
         // A session resumed after a long pause is compacted first (the
         // same guards as automatic compaction).
         if std::mem::take(&mut self.idle_compact) {
@@ -1208,36 +1065,6 @@ where
                     }
                     _ => message.content.clone(),
                 };
-                // Code was edited and nothing checked it since: asked once
-                // to verify before finishing (`verify_on_stop`).
-                if self.policy.verify_on_stop
-                    && !verify_nudged
-                    && !cut_off
-                    && !(limited && turns >= self.max_turns)
-                    && self.unverified.load(std::sync::atomic::Ordering::Relaxed)
-                    && !self.toolbox.specs().is_empty()
-                {
-                    verify_nudged = true;
-                    tracing::debug!("verify_on_stop: code changed without a check; asking once");
-                    let nudge = Message::user(crate::verify::VERIFY_NUDGE);
-                    self.history.push(nudge.clone());
-                    pending_nudge = Some((nudge, text));
-                    continue;
-                }
-                if let Some(memory) = &self.memory
-                    && !text.trim().is_empty()
-                {
-                    // Saving must never hold up the reply.
-                    let memory = memory.clone();
-                    let (user, assistant) = (input.to_string(), text.clone());
-                    let session = self.conversation.clone();
-                    self.memory_saves.retain(|save| !save.is_finished());
-                    self.memory_saves.push(tokio::spawn(async move {
-                        let _ = memory
-                            .sync_turn(&user, &assistant, session.as_deref())
-                            .await;
-                    }));
-                }
                 // The agent keeps its history: a chat reuses it for the next
                 // turn. (Taking it here once made every later turn start
                 // without the conversation.)
@@ -1382,7 +1209,6 @@ where
                     self.close_batch(&batch[index..], true, &events);
                     return Err(AgentError::Stopped);
                 };
-                let mut images = Vec::new();
                 let mut verdict = Verdict::Fine;
                 let content = match gated {
                     crate::gate::Gated::Rejected(rejection) => {
@@ -1398,7 +1224,6 @@ where
                     crate::gate::Gated::Ran {
                         content,
                         ok,
-                        images: produced_images,
                         attachments: produced,
                     } => {
                         ran = true;
@@ -1410,9 +1235,7 @@ where
                             &events,
                             &mut attachments,
                         );
-                        images = produced_images;
                         let mut content = content;
-                        self.discover(&call, &mut content);
                         verdict = guard.after(&call, &content, self.policy.attended);
                         if let Verdict::Warn(_) = verdict {
                             content.push_str(&repeat_warning());
@@ -1420,9 +1243,7 @@ where
                         content
                     }
                 };
-                // Images ride on the tool message; each adapter sends them
-                // the way its API allows (see `oscar-providers`).
-                let result_msg = Message::tool_result(call.id.clone(), content).with_images(images);
+                let result_msg = Message::tool_result(call.id.clone(), content);
                 self.history.push(result_msg.clone());
                 self.record(&result_msg);
                 index += 1;
@@ -1465,10 +1286,10 @@ where
     /// a stop): it was never recorded, and leaves the history too.
     fn drop_nudge(&mut self, pending: &mut Option<(Message, String)>) {
         if pending.take().is_some()
-            && self.history.last().is_some_and(|m| {
-                m.role == Role::User
-                    && (m.content == INTENT_NUDGE || m.content == crate::verify::VERIFY_NUDGE)
-            })
+            && self
+                .history
+                .last()
+                .is_some_and(|m| m.role == Role::User && m.content == INTENT_NUDGE)
         {
             self.history.pop();
         }
@@ -1515,15 +1336,6 @@ where
         events: &Events,
         attachments: &mut Vec<Attachment>,
     ) {
-        // Verify-on-stop: an edit of code marks the turn, a check clears it.
-        if self.policy.verify_on_stop {
-            use std::sync::atomic::Ordering;
-            if ok && crate::verify::edits_code(call) {
-                self.unverified.store(true, Ordering::Relaxed);
-            } else if crate::verify::checks_code(call) {
-                self.unverified.store(false, Ordering::Relaxed);
-            }
-        }
         send(
             events,
             AgentEvent::ToolResult {
@@ -1552,26 +1364,6 @@ where
                 },
             );
             attachments.push(file);
-        }
-    }
-
-    /// Add the context files of subdirectories `call` first reaches into to
-    /// its result (nothing on a remote host, or without discovery).
-    fn discover(&mut self, call: &ToolCall, content: &mut String) {
-        if matches!(self.ctx.reach, crate::tool::Reach::Remote(_)) {
-            return;
-        }
-        let Some(discovery) = self.discovery.as_mut() else {
-            return;
-        };
-        let mut found = Vec::new();
-        for path in crate::identity::call_paths(&call.arguments) {
-            found.extend(discovery.touch(&self.ctx.workspace, &path));
-        }
-        let rendered = crate::identity::render_discovered(&found);
-        if !rendered.is_empty() {
-            content.push_str("\n\n");
-            content.push_str(&rendered);
         }
     }
 
@@ -1661,16 +1453,11 @@ where
         let mut ran = false;
         let mut stop = None;
         for (i, call) in calls.iter().enumerate().take(limit) {
-            let (content, images) = match &cleared[i] {
-                Err(text) => (text.clone(), Vec::new()),
+            let content = match &cleared[i] {
+                Err(text) => text.clone(),
                 Ok(()) => {
-                    let (content, ok, images, produced) = results.next().unwrap_or_else(|| {
-                        (
-                            "tool failed: no result".to_string(),
-                            false,
-                            Vec::new(),
-                            Vec::new(),
-                        )
+                    let (content, ok, produced) = results.next().unwrap_or_else(|| {
+                        ("tool failed: no result".to_string(), false, Vec::new())
                     });
                     ran = true;
                     if first != Some(i) {
@@ -1685,7 +1472,6 @@ where
                     }
                     self.announce_result(call, ok, &content, produced, events, attachments);
                     let mut content = content;
-                    self.discover(call, &mut content);
                     match guard.after(call, &content, attended) {
                         Verdict::Warn(_) => content.push_str(&repeat_warning()),
                         Verdict::Stop(count) => {
@@ -1693,10 +1479,10 @@ where
                         }
                         Verdict::Fine => {}
                     }
-                    (content, images)
+                    content
                 }
             };
-            let msg = Message::tool_result(call.id.clone(), content).with_images(images);
+            let msg = Message::tool_result(call.id.clone(), content);
             self.history.push(msg.clone());
             self.record(&msg);
         }
@@ -1796,7 +1582,6 @@ where
         let turn = Turn {
             id: crate::provider::next_turn(),
             said: Default::default(),
-            vision_key: String::new(),
             streamed: Default::default(),
         };
         self.manual_keep = keep;
@@ -2037,12 +1822,6 @@ where
                 .messages
                 .insert(0, Message::system(self.system_text()));
         }
-        // Only the newest images go out, and none to a blind model.
-        crate::vision::shape_images(
-            &mut request.messages,
-            self.ctx.vision,
-            crate::vision::MAX_IMAGES_IN_CONTEXT,
-        );
         request
     }
 
@@ -2059,7 +1838,6 @@ where
         let turn = Turn {
             id: crate::provider::next_turn(),
             said: Default::default(),
-            vision_key: String::new(),
             streamed: Default::default(),
         };
         let ping = Message::user("(Keeping the conversation ready: answer with one word.)");
@@ -2075,7 +1853,7 @@ where
     /// Send one request, recovering once from each refusal another request
     /// can fix: an output cap the model does not allow (lowered for good), a
     /// reasoning or caching setting it does not take (dropped for good),
-    /// images it does not see (see `send_once`), a conversation too long for
+    /// a conversation too long for
     /// its window (compressed, with the window learned from the error).
     async fn request(
         &mut self,
@@ -2088,7 +1866,7 @@ where
         let mut recovered = 0usize;
         loop {
             let request = self.build_request(turn, extra, no_tools);
-            let error = match self.send_once(request, events, turn).await {
+            let error = match self.complete_streamed(request, events, turn).await {
                 Ok(completion) => return Ok(completion),
                 Err(error) => error,
             };
@@ -2200,42 +1978,6 @@ where
                 continue;
             }
             return Err(error.into());
-        }
-    }
-
-    /// One provider call. A model nobody said was blind that refuses the
-    /// images is told about once: images stay off for the rest of this
-    /// agent's life and the request goes again without them.
-    async fn send_once(
-        &mut self,
-        request: CompletionRequest,
-        events: &Events,
-        turn: &Turn,
-    ) -> Result<Completion, ProviderError> {
-        // Kept only when there are images, for a retry without them.
-        let fallback = request
-            .messages
-            .iter()
-            .any(|m| !m.images.is_empty())
-            .then(|| request.clone());
-        match (
-            self.complete_streamed(request, events, turn).await,
-            fallback,
-        ) {
-            (Ok(completion), _) => Ok(completion),
-            (Err(e), Some(mut retry)) if crate::vision::refuses_images(&e) => {
-                send(
-                    events,
-                    AgentEvent::ImagesRefused {
-                        error: e.to_string(),
-                    },
-                );
-                self.ctx.vision = crate::vision::Vision::No;
-                crate::vision::remember_refusal(&turn.vision_key);
-                crate::vision::shape_images(&mut retry.messages, crate::vision::Vision::No, 0);
-                self.complete_streamed(retry, events, turn).await
-            }
-            (Err(e), _) => Err(e),
         }
     }
 
@@ -2383,16 +2125,6 @@ where
         let replaced = split.replaced();
         let tail = self.history.len() - split.tail_start;
         let middle = self.history[split.head_end..split.tail_start].to_vec();
-        // The memory provider sees what is about to be summarised away
-        // (in the background: compression does not wait for it).
-        if let Some(memory) = &self.memory {
-            let (memory, messages) = (memory.clone(), middle.clone());
-            let session = self.conversation.clone();
-            self.memory_saves.retain(|save| !save.is_finished());
-            self.memory_saves.push(tokio::spawn(async move {
-                let _ = memory.before_compress(&messages, session.as_deref()).await;
-            }));
-        }
         let latest = compress::latest_user_request(&self.history[split.tail_start..])
             .is_none()
             .then(|| compress::latest_user_request(&middle).map(str::to_string))
@@ -2591,8 +2323,6 @@ struct Turn {
     id: u64,
     /// Provider notices already shown in this turn.
     said: Said,
-    /// `provider/model`, for remembering a refusal of images.
-    vision_key: String,
     /// Text deltas the current request has streamed (a redirect says when
     /// it cut a reply off).
     streamed: Arc<std::sync::atomic::AtomicUsize>,

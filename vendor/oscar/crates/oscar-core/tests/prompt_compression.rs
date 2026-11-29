@@ -223,18 +223,14 @@ fn compression_never_splits_a_tool_call_from_its_result() {
 
 #[test]
 fn assembled_prompt_is_stable_for_unchanged_state() {
-    use oscar_core::identity::{ContextFile, workspace_context};
-
     let ws = oscar_testkit::TempDir::new("prompt");
     std::fs::write(ws.join("AGENTS.md"), "run cargo test\n").unwrap();
-    let files = workspace_context(&ws);
 
     let build = |date: &str| {
         oscar_core::prompt::assemble(
             "You are Oscar.",
             &ws,
             &oscar_core::Reach::Workspace,
-            &files,
             "1. deploys use ./ship.sh",
             "- demo: Demonstrate a skill.",
             date,
@@ -244,14 +240,14 @@ fn assembled_prompt_is_stable_for_unchanged_state() {
     let a = build("2026-11-22");
     let b = build("2026-11-22");
     assert_eq!(a.render(), b.render(), "same state must render identically");
-    assert!(a.render().contains("run cargo test"));
+    assert!(!a.render().contains("run cargo test"));
     assert!(
         a.render().contains("mounted at /work") && a.render().contains("no network"),
         "the model is told what the shell sandbox looks like"
     );
 
     assert!(
-        a.context.contains("Never print secrets") && a.context.contains("`vision_analyze`"),
+        a.context.contains("Never print secrets") && a.context.contains("`task`"),
         "the secret and helper rules are in the cached context tier"
     );
     // No "I'll keep an eye on it" with nothing scheduled.
@@ -271,7 +267,6 @@ fn assembled_prompt_is_stable_for_unchanged_state() {
         "You are Oscar.",
         &other,
         &oscar_core::Reach::Workspace,
-        &[],
         "",
         "",
         "2026-11-22",
@@ -283,7 +278,6 @@ fn assembled_prompt_is_stable_for_unchanged_state() {
             protected: vec![],
             readable: vec![],
         },
-        &[],
         "",
         "",
         "2026-11-22",
@@ -291,12 +285,6 @@ fn assembled_prompt_is_stable_for_unchanged_state() {
     assert!(host.render().contains("run on this machine") && !host.render().contains("/work"));
     assert!(!a.same_prefix(&d), "workspace belongs in the context tier");
 
-    let _ = ContextFile {
-        label: String::new(),
-        path: ws.to_path_buf(),
-        text: String::new(),
-        truncated: false,
-    };
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&other);
 }

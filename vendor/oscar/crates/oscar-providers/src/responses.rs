@@ -300,7 +300,7 @@ fn to_input(
                 continue;
             }
             Role::User => {
-                input.push(json!({"type": "message", "role": "user", "content": user_content(m)}));
+                input.push(json!({"type": "message", "role": "user", "content": m.content}));
             }
             Role::Assistant => assistant_items(m, names, &mut ids, issuer, model, &mut input),
             Role::Tool => {
@@ -310,7 +310,7 @@ fn to_input(
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": ids.for_output(id),
-                        "output": tool_output(m),
+                        "output": m.content,
                     }));
                 }
             }
@@ -318,38 +318,6 @@ fn to_input(
         leading = false;
     }
     (instructions.join("\n\n"), input)
-}
-
-/// A user message's content: the plain string, or `input_text` and
-/// `input_image` parts (data URLs) when it carries images.
-fn user_content(m: &Message) -> Value {
-    if m.images.is_empty() {
-        return json!(m.content);
-    }
-    let mut parts = Vec::new();
-    if !m.content.is_empty() {
-        parts.push(json!({"type": "input_text", "text": m.content}));
-    }
-    parts.extend(m.images.iter().map(input_image));
-    Value::Array(parts)
-}
-
-/// A function call's output: the string, or (with images) a list of input
-/// content items, which the API takes in `function_call_output.output`.
-fn tool_output(m: &Message) -> Value {
-    if m.images.is_empty() {
-        return json!(m.content);
-    }
-    let mut parts = Vec::new();
-    if !m.content.is_empty() {
-        parts.push(json!({"type": "input_text", "text": m.content}));
-    }
-    parts.extend(m.images.iter().map(input_image));
-    Value::Array(parts)
-}
-
-fn input_image(image: &oscar_core::ImagePart) -> Value {
-    json!({"type": "input_image", "image_url": image.data_url()})
 }
 
 /// One assistant message as input items. With replayable items from this

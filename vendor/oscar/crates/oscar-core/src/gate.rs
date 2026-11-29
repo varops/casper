@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::agent::{Approver, Decision};
-use crate::message::{Attachment, ImagePart, ToolCall};
+use crate::message::{Attachment, ToolCall};
 use crate::tool::{ToolContext, Toolbox};
 
 /// Why a call never ran.
@@ -36,13 +36,12 @@ impl Rejection {
 pub enum Gated {
     /// Never ran: unknown tool, invalid arguments, or denied.
     Rejected(Rejection),
-    /// Ran. `content` is redacted; `ok` is false for tool errors. `images`
-    /// ride on the tool message; `attachments` are files the tool produced
+    /// Ran. `content` is redacted; `ok` is false for tool errors.
+    /// `attachments` are files the tool produced
     /// for the user (e.g. speech).
     Ran {
         content: String,
         ok: bool,
-        images: Vec<ImagePart>,
         attachments: Vec<Attachment>,
     },
 }
@@ -252,25 +251,25 @@ pub async fn execute<B>(toolbox: &B, call: &ToolCall, ctx: &ToolContext) -> (Str
 where
     B: Toolbox + ?Sized,
 {
-    let (content, ok, _, _) = execute_with_media(toolbox, call, ctx).await;
+    let (content, ok, _) = execute_with_media(toolbox, call, ctx).await;
     (content, ok)
 }
 
-/// [`execute`], keeping the images and files the tool produced.
+/// [`execute`], keeping the files the tool produced.
 pub async fn execute_with_media<B>(
     toolbox: &B,
     call: &ToolCall,
     ctx: &ToolContext,
-) -> (String, bool, Vec<ImagePart>, Vec<Attachment>)
+) -> (String, bool, Vec<Attachment>)
 where
     B: Toolbox + ?Sized,
 {
     let call = &*resolve(toolbox, call);
-    let (content, ok, images, attachments) = match toolbox.execute(call, ctx).await {
-        Ok(out) => (out.content, !out.is_error, out.images, out.attachments),
-        Err(e) => (format!("tool failed: {e}"), false, Vec::new(), Vec::new()),
+    let (content, ok, attachments) = match toolbox.execute(call, ctx).await {
+        Ok(out) => (out.content, !out.is_error, out.attachments),
+        Err(e) => (format!("tool failed: {e}"), false, Vec::new()),
     };
-    (crate::secret::redact(&content), ok, images, attachments)
+    (crate::secret::redact(&content), ok, attachments)
 }
 
 /// [`authorize`], then [`execute`]. `on_run` is called once the call is
@@ -290,11 +289,10 @@ where
         return Gated::Rejected(rejection);
     }
     on_run();
-    let (content, ok, images, attachments) = execute_with_media(toolbox, call, ctx).await;
+    let (content, ok, attachments) = execute_with_media(toolbox, call, ctx).await;
     Gated::Ran {
         content,
         ok,
-        images,
         attachments,
     }
 }

@@ -131,11 +131,8 @@ pub fn estimate_chars(messages: &[Message]) -> usize {
         .sum()
 }
 
-/// Tokens an image is counted as (a mid-sized screenshot).
-const IMAGE_TOKENS: u64 = 1_600;
-
 /// A rough token count for one message: ≈4 characters per token for text and
-/// tool arguments, a flat amount per image.
+/// tool arguments.
 pub fn estimate_message_tokens(m: &Message) -> u64 {
     let args: usize = m
         .tool_calls
@@ -145,7 +142,7 @@ pub fn estimate_message_tokens(m: &Message) -> u64 {
     // The model's reasoning that goes back with its reply (chat completions).
     let reasoning = m.provider_items.as_ref().map_or(0, |p| p.reasoning_chars());
     let chars = m.content.len() + args + reasoning;
-    (chars as u64).div_ceil(4) + IMAGE_TOKENS * m.images.len() as u64 + 8
+    (chars as u64).div_ceil(4) + 8
 }
 
 /// [`estimate_message_tokens`] over a slice.
@@ -288,13 +285,9 @@ pub fn render_for_summary(messages: &[Message]) -> Vec<String> {
     let mut names = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
-        let images = match m.images.len() {
-            0 => String::new(),
-            n => format!(" [{n} image(s)]"),
-        };
         let entry = match m.role {
             Role::System => format!("SYSTEM NOTE: {}", clip(&m.content, 4_000)),
-            Role::User => format!("USER{images}: {}", clip(&m.content, 6_000)),
+            Role::User => format!("USER: {}", clip(&m.content, 6_000)),
             Role::Assistant => {
                 let mut text = format!("ASSISTANT: {}", clip(&m.content, 6_000));
                 for call in &m.tool_calls {
@@ -314,7 +307,7 @@ pub fn render_for_summary(messages: &[Message]) -> Vec<String> {
                     .and_then(|id| names.get(id))
                     .map(String::as_str)
                     .unwrap_or("tool");
-                format!("RESULT of {name}{images}: {}", clip(&m.content, 2_000))
+                format!("RESULT of {name}: {}", clip(&m.content, 2_000))
             }
         };
         out.push(entry);
@@ -548,7 +541,6 @@ pub fn compress(messages: &[Message], policy: &CompressionPolicy) -> Compression
             tool_calls: Vec::new(),
             tool_call_id: None,
             provider_items: None,
-            images: Vec::new(),
         });
         out.extend_from_slice(tail);
         CompressionOutcome {

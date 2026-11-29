@@ -26,7 +26,7 @@
 
 use async_trait::async_trait;
 use oscar_core::{
-    Completion, CompletionRequest, Delta, DeltaSink, ImagePart, Message, Provider, ProviderError,
+    Completion, CompletionRequest, Delta, DeltaSink, Message, Provider, ProviderError,
     ReasoningEffort, Role, StopReason, ToolCall, Usage,
 };
 use serde_json::{Value, json};
@@ -448,7 +448,7 @@ fn transcript_turn(messages: &[Message]) -> Value {
     if let [only] = talk.as_slice()
         && only.role == Role::User
     {
-        return user_turn(&only.content, &only.images);
+        return user_turn(&only.content);
     }
     let (last_user, earlier) = match talk.split_last() {
         Some((last, rest)) if last.role == Role::User => (Some(*last), rest),
@@ -482,11 +482,11 @@ fn transcript_turn(messages: &[Message]) -> Value {
         Some(u) => {
             text.push_str("[The new message:]\n\n");
             text.push_str(&u.content);
-            user_turn(&text, &u.images)
+            user_turn(&text)
         }
         None => {
             text.push_str("[Carry on with the task from here.]");
-            user_turn(&text, &[])
+            user_turn(&text)
         }
     }
 }
@@ -500,20 +500,8 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// A stream-json user message.
-fn user_turn(text: &str, images: &[ImagePart]) -> Value {
-    let content = if images.is_empty() {
-        Value::String(text.to_string())
-    } else {
-        let mut blocks = vec![json!({"type": "text", "text": text})];
-        for i in images {
-            blocks.push(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": i.mime, "data": i.data},
-            }));
-        }
-        Value::Array(blocks)
-    };
-    json!({"type": "user", "message": {"role": "user", "content": content}})
+fn user_turn(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}})
 }
 
 /// A folder only this user can open, removed when dropped.
@@ -849,13 +837,13 @@ impl Session {
                 for r in &results {
                     answers.insert(
                         r.tool_call_id.clone().unwrap_or_default(),
-                        tool_reply(&r.content, &r.images, false),
+                        tool_reply(&r.content, false),
                     );
                 }
                 for c in &calls {
                     answers
                         .entry(c.id.clone())
-                        .or_insert_with(|| tool_reply("This call did not run.", &[], true));
+                        .or_insert_with(|| tool_reply("This call did not run.", true));
                 }
                 if after
                     .iter()
@@ -867,7 +855,7 @@ impl Session {
                     // the results.
                     for m in &after {
                         tracing::debug!("claude-code: a steer joins the running turn");
-                        self.send(label, &user_turn(&m.content, &m.images)).await?;
+                        self.send(label, &user_turn(&m.content)).await?;
                         self.wait_for_echo(&m.content).await;
                     }
                     self.known.extend(new.iter().map(|m| key(m)));
@@ -888,7 +876,7 @@ impl Session {
                 // Oscar went on without these calls: end the old turn first.
                 let mut answers = HashMap::new();
                 for c in &calls {
-                    answers.insert(c.id.clone(), tool_reply("Stopped by the user.", &[], true));
+                    answers.insert(c.id.clone(), tool_reply("Stopped by the user.", true));
                 }
                 self.finish_old_turn(label, Some((answers, calls))).await?;
                 self.new_turn(label, request, results, after, sink).await
@@ -916,9 +904,8 @@ impl Session {
             });
         }
         let text: Vec<&str> = after.iter().map(|m| m.content.as_str()).collect();
-        let images: Vec<ImagePart> = after.iter().flat_map(|m| m.images.clone()).collect();
         self.known.extend(after.iter().map(|m| key(m)));
-        self.run_turn(label, user_turn(&text.join("\n\n"), &images), sink)
+        self.run_turn(label, user_turn(&text.join("\n\n")), sink)
             .await
     }
 
@@ -1016,7 +1003,7 @@ impl Session {
             let reply = held
                 .as_mut()
                 .and_then(|(answers, calls)| take_answer(answers, calls, &call))
-                .unwrap_or_else(|| tool_reply("Stopped by the user.", &[], true));
+                .unwrap_or_else(|| tool_reply("Stopped by the user.", true));
             let _ = call.reply.send(reply);
         }
         self.send(label, &interrupt).await?;
@@ -1042,7 +1029,7 @@ impl Session {
                     let reply = held
                         .as_mut()
                         .and_then(|(answers, calls)| take_answer(answers, calls, &call))
-                        .unwrap_or_else(|| tool_reply("Stopped by the user.", &[], true));
+                        .unwrap_or_else(|| tool_reply("Stopped by the user.", true));
                     let _ = call.reply.send(reply);
                 }
                 Some(Event::Closed) | None => return Err(self.gone(label, "output ended")),
@@ -1220,12 +1207,8 @@ fn take_answer(
 }
 
 /// An MCP `tools/call` result.
-fn tool_reply(text: &str, images: &[ImagePart], is_error: bool) -> Value {
-    let mut content = vec![json!({"type": "text", "text": text})];
-    for i in images {
-        content.push(json!({"type": "image", "data": i.data, "mimeType": i.mime}));
-    }
-    json!({"content": content, "isError": is_error})
+fn tool_reply(text: &str, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
 /// Usage of one model call, the way Oscar counts it: every input token in
@@ -1381,7 +1364,7 @@ async fn serve_mcp(
                         let id = id.clone();
                         tokio::spawn(async move {
                             let result = reply_rx.await.unwrap_or_else(|_| {
-                                tool_reply("Oscar stopped before this call ran.", &[], true)
+                                tool_reply("Oscar stopped before this call ran.", true)
                             });
                             let _ = out.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
                         });

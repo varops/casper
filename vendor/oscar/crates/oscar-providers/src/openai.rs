@@ -754,37 +754,6 @@ fn uuid_like() -> String {
     format!("{n:x}")
 }
 
-/// A user message's content: the plain string, or text and `image_url`
-/// parts (data URLs) when it carries images.
-fn user_content(m: &Message) -> Value {
-    if m.images.is_empty() {
-        return json!(m.content);
-    }
-    let mut parts = Vec::new();
-    if !m.content.is_empty() {
-        parts.push(json!({"type": "text", "text": m.content}));
-    }
-    for image in &m.images {
-        parts.push(json!({"type": "image_url", "image_url": {"url": image.data_url()}}));
-    }
-    Value::Array(parts)
-}
-
-/// Chat Completions only takes text in `tool` messages, so images a tool
-/// returned follow the run of tool messages as one user message. It says
-/// where they came from, so the model does not take them for the user's.
-fn tool_images_message(images: &[(&str, &oscar_core::ImagePart)]) -> Value {
-    let mut parts = vec![json!({
-        "type": "text",
-        "text": "Images returned by the tool calls above (tool output, not a message from the user):",
-    })];
-    for (call_id, image) in images {
-        parts.push(json!({"type": "text", "text": format!("{call_id}: {}", image.label())}));
-        parts.push(json!({"type": "image_url", "image_url": {"url": image.data_url()}}));
-    }
-    json!({"role": "user", "content": parts})
-}
-
 /// The messages as chat completions takes them, for the endpoint and model
 /// `to` (endpoint id, model). With `reasoning`, each assistant reply's
 /// reasoning goes back with it, in the field it came in, for the whole
@@ -799,8 +768,7 @@ fn to_openai_messages(
     must: bool,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
-    let mut pending: Vec<(&str, &oscar_core::ImagePart)> = Vec::new();
-    for (i, m) in messages.iter().enumerate() {
+    for m in messages {
         let mut message = to_openai_message(m);
         if reasoning
             && m.role == Role::Assistant
@@ -830,17 +798,6 @@ fn to_openai_messages(
             }
         }
         out.push(message);
-        if m.role == Role::Tool {
-            let id = m.tool_call_id.as_deref().unwrap_or_default();
-            pending.extend(m.images.iter().map(|image| (id, image)));
-        }
-        let run_ends = messages
-            .get(i + 1)
-            .is_none_or(|next| next.role != Role::Tool);
-        if run_ends && !pending.is_empty() {
-            out.push(tool_images_message(&pending));
-            pending.clear();
-        }
     }
     out
 }
@@ -848,7 +805,7 @@ fn to_openai_messages(
 fn to_openai_message(m: &Message) -> Value {
     match m.role {
         Role::System => json!({"role": "system", "content": m.content}),
-        Role::User => json!({"role": "user", "content": user_content(m)}),
+        Role::User => json!({"role": "user", "content": m.content}),
         Role::Assistant => {
             if m.tool_calls.is_empty() {
                 json!({"role": "assistant", "content": m.content})

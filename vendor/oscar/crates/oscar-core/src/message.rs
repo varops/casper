@@ -35,45 +35,6 @@ pub struct ProviderItems {
     pub items: Vec<serde_json::Value>,
 }
 
-/// An image for the model to see, carried inline (base64) so a transcript
-/// is self-contained and adapters need no file access.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImagePart {
-    /// `image/png`, `image/jpeg`, `image/webp` or `image/gif`.
-    pub mime: String,
-    /// The image bytes, standard base64 without a `data:` prefix.
-    pub data: String,
-    /// Where it came from (a path, a URL, "screenshot"), for display and
-    /// for the note that stands in when the image is left out of a request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-impl ImagePart {
-    pub fn new(mime: impl Into<String>, data: impl Into<String>) -> Self {
-        Self {
-            mime: mime.into(),
-            data: data.into(),
-            source: None,
-        }
-    }
-
-    pub fn with_source(mut self, source: impl Into<String>) -> Self {
-        self.source = Some(source.into());
-        self
-    }
-
-    /// `data:<mime>;base64,<data>`, the form OpenAI-style APIs take.
-    pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.data)
-    }
-
-    /// How the image is named in notes: its source, or its type.
-    pub fn label(&self) -> String {
-        self.source.clone().unwrap_or_else(|| self.mime.clone())
-    }
-}
-
 /// A file a tool produced for the user (spoken audio, say). Surfaces that
 /// can deliver files send it; the others show the path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,10 +55,6 @@ pub struct Message {
     /// messages and in sessions written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_items: Option<ProviderItems>,
-    /// Images that go with the text: what a user attached, or what a tool
-    /// returned (a screenshot). Absent in sessions written before images.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<ImagePart>,
 }
 
 /// `ProviderItems::api` of what a chat-completions reply keeps to send
@@ -173,7 +130,6 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             provider_items: None,
-            images: Vec::new(),
         }
     }
 
@@ -184,7 +140,6 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             provider_items: None,
-            images: Vec::new(),
         }
     }
 
@@ -195,19 +150,12 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
             provider_items: None,
-            images: Vec::new(),
         }
     }
 
     /// Attach provider-opaque items to replay with this message.
     pub fn with_provider_items(mut self, items: Option<ProviderItems>) -> Self {
         self.provider_items = items;
-        self
-    }
-
-    /// Attach images to show the model with this message.
-    pub fn with_images(mut self, images: Vec<ImagePart>) -> Self {
-        self.images = images;
         self
     }
 }
@@ -234,24 +182,6 @@ mod tests {
         }));
         let text = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&text).unwrap(), msg);
-    }
-
-    #[test]
-    fn messages_without_images_serialise_as_before_and_images_round_trip() {
-        let old = r#"{"role":"user","content":"look"}"#;
-        let msg: Message = serde_json::from_str(old).unwrap();
-        assert!(msg.images.is_empty());
-        assert_eq!(serde_json::to_string(&msg).unwrap(), old);
-
-        let msg = Message::user("look").with_images(vec![
-            ImagePart::new("image/png", "iVBORw0KGgo=").with_source("shot.png"),
-        ]);
-        let text = serde_json::to_string(&msg).unwrap();
-        assert_eq!(serde_json::from_str::<Message>(&text).unwrap(), msg);
-        assert_eq!(
-            msg.images[0].data_url(),
-            "data:image/png;base64,iVBORw0KGgo="
-        );
     }
 }
 

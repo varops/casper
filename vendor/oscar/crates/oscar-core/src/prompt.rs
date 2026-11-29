@@ -84,21 +84,11 @@ pub fn assemble(
     identity: &str,
     workspace: &std::path::Path,
     reach: &crate::tool::Reach,
-    context_files: &[crate::identity::ContextFile],
     memory: &str,
     skills: &str,
     date: &str,
 ) -> SystemPrompt {
-    assemble_at(
-        identity,
-        workspace,
-        reach,
-        None,
-        context_files,
-        memory,
-        skills,
-        date,
-    )
+    assemble_at(identity, workspace, reach, None, memory, skills, date)
 }
 
 /// [`assemble`], with `place` (where commands run, said in full) instead
@@ -110,7 +100,6 @@ pub fn assemble_at(
     workspace: &std::path::Path,
     reach: &crate::tool::Reach,
     place: Option<&str>,
-    context_files: &[crate::identity::ContextFile],
     memory: &str,
     skills: &str,
     date: &str,
@@ -145,24 +134,18 @@ pub fn assemble_at(
             &remote_text
         }
     };
-    let mut context = format!(
+    let context = format!(
         "Workspace: {}\nCalls that need approval pass the approval gate first; dangerous \
          commands always need the human's yes.\nNever print secrets or any part of them \
          (prefixes, lengths); keys are set by the user or `oscar setup`, not read from other \
          programs' key files. Prefer the `task` tool (a helper can use another model) and \
-         `vision_analyze` for images over starting another oscar from the shell.\nNothing of \
+         over starting another oscar from the shell.\nNothing of \
          yours runs between messages unless a job is scheduled: never say you will keep an eye \
          on something, check back, follow up or flag it later unless you scheduled that check \
          now with the `cronjob` tool and say when it runs; otherwise offer to schedule one.\n\
          {reach_text}",
         workspace.display()
     );
-    let rendered = crate::identity::render_context(context_files);
-    if !rendered.is_empty() {
-        context.push_str("\n\n");
-        context.push_str(&rendered);
-    }
-
     let mut volatile = format!("Today is {date}.");
     if !memory.is_empty() {
         volatile.push_str(&format!(

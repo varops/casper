@@ -3,6 +3,7 @@ name = "casper"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
+license = "Apache-2.0"
 description = "The friendly ghost in the machine: a resident SRE agent for Linux"
 
 [dependencies]

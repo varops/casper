@@ -848,7 +848,7 @@ impl Tool for ReadPath {
 }
 
 #[tokio::test]
-async fn a_subdirectory_s_context_file_comes_with_the_first_result_there() {
+async fn project_instructions_do_not_ride_on_tool_results() {
     let ws = oscar_testkit::TempDir::new("loop-discover");
     std::fs::create_dir_all(ws.join("app/src")).unwrap();
     std::fs::write(ws.join("app/AGENTS.md"), "In app/: run `make app-test`.").unwrap();
@@ -865,12 +865,14 @@ async fn a_subdirectory_s_context_file_comes_with_the_first_result_there() {
         "m",
         "You are Oscar.",
         ToolContext::new(&ws),
-    )
-    .with_context_discovery(oscar_core::Discovery::new(20_000));
+    );
     agent.run("look at main", None).await.unwrap();
     let got = results(agent.history());
-    assert!(got[0].1.contains("make app-test"), "{}", got[0].1);
-    assert!(got[0].1.contains("app/AGENTS.md"));
-    assert!(!got[1].1.contains("make app-test"), "once per folder");
+    assert_eq!(got.len(), 2);
+    for (_, content) in got {
+        assert_eq!(content, "contents of \"app/src/main.rs\"");
+        assert!(!content.contains("make app-test"));
+        assert!(!content.contains("app/AGENTS.md"));
+    }
     let _ = std::fs::remove_dir_all(&ws);
 }

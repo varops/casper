@@ -1,13 +1,13 @@
-//! Loop extras: verify-on-stop (one nudge when code was edited and nothing
-//! checked it), the ephemeral system prompt and prefilled messages (sent,
+//! Loop extras: no automatic code-verification nudge, the ephemeral system
+//! prompt and prefilled messages (sent,
 //! never recorded), and idle compaction before a resumed session's first
 //! request.
 
 use async_trait::async_trait;
 use oscar_core::{
-    Agent, AlwaysAllow, Completion, CompletionRequest, CompressionPolicy, DeltaSink, LoopPolicy,
-    Message, Provider, ProviderError, Recorder, Role, StopReason, Tool, ToolCall, ToolContext,
-    ToolError, ToolOutput, ToolSpec, Usage,
+    Agent, AlwaysAllow, Completion, CompletionRequest, CompressionPolicy, DeltaSink, Message,
+    Provider, ProviderError, Recorder, Role, StopReason, Tool, ToolCall, ToolContext, ToolError,
+    ToolOutput, ToolSpec, Usage,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -114,117 +114,42 @@ fn tools() -> oscar_core::tool::Registry {
         .with(Fake("read_file"))
 }
 
-fn agent(provider: Script, verify: bool) -> Agent<Script, oscar_core::tool::Registry, AlwaysAllow> {
+fn agent(provider: Script) -> Agent<Script, oscar_core::tool::Registry, AlwaysAllow> {
     Agent::new(
         provider,
         tools(),
         AlwaysAllow,
         "m",
-        "You are Oscar.",
+        "You are Casper.",
         ToolContext::new(std::env::temp_dir()),
     )
-    .with_loop_policy(LoopPolicy {
-        verify_on_stop: verify,
-        ..LoopPolicy::default()
-    })
-}
-
-fn has_nudge(request: &CompletionRequest) -> bool {
-    request
-        .messages
-        .iter()
-        .any(|m| m.role == Role::User && m.content == oscar_core::verify::VERIFY_NUDGE)
 }
 
 #[tokio::test]
-async fn an_edit_without_a_check_is_nudged_once_and_the_answer_after_it_ends_the_turn() {
+async fn code_edits_do_not_trigger_extra_model_calls_or_verification_nudges() {
     let (provider, seen) = script(vec![
         call(
             "c1",
             "write_file",
             json!({"path": "src/lib.rs", "content": "x"}),
         ),
-        say("I changed src/lib.rs."),
-        call("c2", "bash", json!({"command": "cargo test"})),
-        say("Tests pass. I changed src/lib.rs."),
-    ]);
-    let tape = Tape::default();
-    let mut agent = agent(provider, true).with_recorder(Box::new(tape.clone()));
-    let out = agent.run("fix it", None).await.unwrap();
-    assert_eq!(out.text, "Tests pass. I changed src/lib.rs.");
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
-    assert!(!has_nudge(&seen[1]));
-    assert!(has_nudge(&seen[2]), "the nudge went with the third request");
-    assert!(has_nudge(&seen[3]));
-    // The nudge is in the record, once, before the model's answer to it.
-    let recorded = tape.0.lock().unwrap();
-    let nudges = recorded
-        .iter()
-        .filter(|m| m.content == oscar_core::verify::VERIFY_NUDGE)
-        .count();
-    assert_eq!(nudges, 1);
-}
-
-#[tokio::test]
-async fn the_nudge_comes_at_most_once_per_turn() {
-    let (provider, seen) = script(vec![
-        call("c1", "write_file", json!({"path": "app.py"})),
-        say("Done."),
-        say("I cannot run tests here."),
-    ]);
-    let mut agent = agent(provider, true);
-    let out = agent.run("fix it", None).await.unwrap();
-    assert_eq!(out.text, "Done.\n\nI cannot run tests here.");
-    assert_eq!(seen.lock().unwrap().len(), 3, "no second nudge");
-}
-
-#[tokio::test]
-async fn a_check_after_the_edit_an_edit_of_docs_or_the_switch_off_mean_no_nudge() {
-    // Edited, then tested: nothing to ask.
-    let (provider, seen) = script(vec![
-        call("c1", "write_file", json!({"path": "src/main.rs"})),
-        call(
-            "c2",
-            "bash",
-            json!({"command": "cargo build && cargo test"}),
-        ),
-        say("Built and tested."),
-    ]);
-    let out = agent(provider, true).run("go", None).await.unwrap();
-    assert_eq!(out.text, "Built and tested.");
-    assert_eq!(seen.lock().unwrap().len(), 3);
-
-    // Only docs edited.
-    let (provider, seen) = script(vec![
-        call("c1", "write_file", json!({"path": "README.md"})),
-        say("Updated the readme."),
-    ]);
-    agent(provider, true).run("go", None).await.unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 2);
-
-    // Off (the default).
-    let (provider, seen) = script(vec![
-        call("c1", "write_file", json!({"path": "src/lib.rs"})),
         say("Changed it."),
-    ]);
-    agent(provider, false).run("go", None).await.unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 2);
-
-    // A new turn starts clean: the edit of the last turn is not asked about.
-    let (provider, seen) = script(vec![
-        call("c1", "write_file", json!({"path": "src/lib.rs"})),
-        call("c2", "bash", json!({"command": "pytest -q"})),
-        say("Done and tested."),
         say("Hello again."),
     ]);
-    let mut agent = agent(provider, true);
-    agent.run("go", None).await.unwrap();
-    let out = agent.run("hi", None).await.unwrap();
-    assert_eq!(out.text, "Hello again.");
-    assert_eq!(seen.lock().unwrap().len(), 4);
+    let tape = Tape::default();
+    let mut agent = agent(provider).with_recorder(Box::new(tape.clone()));
+    assert_eq!(agent.run("fix it", None).await.unwrap().text, "Changed it.");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    agent.run("hi", None).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    let recorded = tape.0.lock().unwrap();
+    let users: Vec<&str> = recorded
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(users, ["fix it", "hi"]);
 }
-
 #[tokio::test]
 async fn the_ephemeral_prompt_and_prefill_are_sent_and_never_recorded() {
     let (provider, seen) = script(vec![say("ok"), say("again")]);

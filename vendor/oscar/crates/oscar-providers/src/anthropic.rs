@@ -545,32 +545,6 @@ impl Accum {
     }
 }
 
-/// A base64 image content block.
-fn image_block(image: &oscar_core::ImagePart) -> Value {
-    json!({
-        "type": "image",
-        "source": {"type": "base64", "media_type": image.mime, "data": image.data},
-    })
-}
-
-/// Text plus image blocks, or the plain string when there are no images.
-/// Empty text blocks are refused by the API, so none is sent.
-fn blocks(text: &str, images: &[oscar_core::ImagePart], images_first: bool) -> Value {
-    if images.is_empty() {
-        return json!(text);
-    }
-    let mut content: Vec<Value> = images.iter().map(image_block).collect();
-    if !text.is_empty() {
-        let text = json!({"type": "text", "text": text});
-        if images_first {
-            content.push(text);
-        } else {
-            content.insert(0, text);
-        }
-    }
-    Value::Array(content)
-}
-
 /// An assistant message's content blocks. With thinking minted by this
 /// endpoint and model, the blocks go back in the order the response gave
 /// them (thinking verbatim, text split as it came); otherwise text, then
@@ -653,21 +627,17 @@ fn to_anthropic_messages(messages: &[Message], issuer: &str, model: &str) -> Vec
     for m in messages {
         match m.role {
             Role::System => {}
-            // Images before the question, as the API guide recommends.
-            Role::User => {
-                out.push(json!({"role": "user", "content": blocks(&m.content, &m.images, true)}))
-            }
+            Role::User => out.push(json!({"role": "user", "content": m.content})),
             Role::Assistant => out.push(json!({
                 "role": "assistant",
                 "content": assistant_content(m, issuer, model),
             })),
-            // A tool result may carry image blocks itself.
             Role::Tool => out.push(json!({
                 "role": "user",
                 "content": [{
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": blocks(&m.content, &m.images, false),
+                    "content": m.content,
                 }],
             })),
         }

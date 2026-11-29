@@ -159,7 +159,6 @@ async fn attached_context_reaches_the_model_but_not_the_record() {
         .run_with_context(
             "explain @a.rs",
             Some("[Attached by Oscar]\n=== file a.rs ===\nfn a() {}"),
-            Vec::new(),
             None,
         )
         .await
@@ -172,9 +171,6 @@ async fn attached_context_reaches_the_model_but_not_the_record() {
     assert_eq!(*kept.0.lock().unwrap(), vec!["explain @a.rs".to_string()]);
 
     // No context: the message goes as typed.
-    agent
-        .run_with_context("plain", None, Vec::new(), None)
-        .await
-        .unwrap();
+    agent.run_with_context("plain", None, None).await.unwrap();
     assert_eq!(script.seen.lock().unwrap().last().unwrap(), "plain");
 }

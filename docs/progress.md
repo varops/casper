@@ -7,10 +7,10 @@ details live in [the implementation plan](implementation-plan.md) and
 ## 0. Project setup
 
 - [x] Review the PRD and confirm open decisions (name, harness, scope, remediation, providers, licence)
-- [x] Create the private repository `automazeio/casper`
+- [x] Create the private repository `varops/casper`
 - [x] Store the original PRD, decisions, and implementation plan in `docs/`
-- [ ] Make the initial commit and push (blocked: Droid-Shield flagged two Oscar test fixtures)
-- [ ] Choose Casper's own licence (inherited Oscar code keeps its MIT notice)
+- [x] Make the initial commit and push
+- [x] Choose Casper's own licence: Apache-2.0 (inherited Oscar code keeps its MIT notice)
 
 ## 1. Adopt Oscar as the starting point
 
@@ -18,7 +18,9 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Copy Oscar 0.1.31's core, providers, approval, net, and testkit crates into `vendor/oscar/` (pinned revision, MIT notices kept)
 - [x] Run Oscar's own test suite in Docker (551 tests pass on Debian trixie)
 - [ ] Rename the adopted crates from `oscar-*` to `casper-*`
-- [ ] Remove Oscar features Casper does not need (OAuth, Bedrock/Vertex, Claude Code, helpers)
+- [x] Decide which Oscar features to keep (see decisions 8–11)
+- [x] Remove `moa`, `side`, `verify`, `memory_provider`, `vision`, and project-file loading (517 remaining Oscar tests pass on Debian trixie)
+- [ ] Bring in `oscar-state`, `oscar-gateway`, `oscar-cron`, and `oscar-tools`
 - [ ] Generate Casper's own third-party notices for the shipped binary
 
 ## 2. Monitoring foundation (milestone 1)

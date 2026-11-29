@@ -22,8 +22,7 @@
 //!
 //! A call can also narrow a helper's tools (`tools`: a subset of the caller's,
 //! never more), ask for a structured answer (`output_schema`: checked, one
-//! retry with the error, then handed back with a note), and forward the
-//! pictures attached to the user's message (`images: true`).
+//! retry with the error, then handed back with a note).
 //!
 //! With a wall-clock limit (`with_timeout`, `helper_timeout`), a helper that
 //! runs past it is stopped and its partial work comes back with a
@@ -528,15 +527,9 @@ impl TaskTool {
                 );
             }
         }
-        // The user's pictures of this turn, when the call asked for them.
-        let images = if job.images {
-            ctx.images.as_ref().clone()
-        } else {
-            Vec::new()
-        };
         let started = std::time::Instant::now();
         let outcome = {
-            let run = agent.run_with(&input, images, events.clone());
+            let run = agent.run(&input, events.clone());
             tokio::pin!(run);
             let limit = async {
                 match self.timeout {
@@ -847,7 +840,6 @@ impl TaskTool {
                         .is_some_and(|p| p.available(&ctx.workspace).is_ok())
             }
         };
-        let images = pick("images").and_then(|v| v.as_bool()).unwrap_or(false);
         Ok(Job {
             task: task.to_string(),
             context,
@@ -857,7 +849,6 @@ impl TaskTool {
             tools,
             output_schema,
             worktree,
-            images,
         })
     }
 }
@@ -873,8 +864,6 @@ struct Job {
     tools: Option<Vec<String>>,
     output_schema: Option<serde_json::Value>,
     worktree: bool,
-    /// Forward the pictures attached to the user's message.
-    images: bool,
 }
 
 /// How a helper's run came to an end.
@@ -1153,12 +1142,6 @@ impl TaskTool {
             json!({"type":"object","description":
                 "Optional: a JSON schema the helper's final answer must match (type, properties, \
                  required, items, enum, additionalProperties); the answer comes back as that JSON"}),
-        );
-        props.insert(
-            "images".into(),
-            json!({"type":"boolean","description":
-                "Optional: give the helper the pictures attached to the user's message this turn \
-                 (a screenshot, a mock-up), for work it must see"}),
         );
         if self.places.is_some() {
             props.insert(

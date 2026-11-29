@@ -1,4 +1,4 @@
-use crate::message::{Attachment, ImagePart, ToolCall};
+use crate::message::{Attachment, ToolCall};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,10 +16,6 @@ pub struct ToolSpec {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
-    /// Images for the model to see with this result (a screenshot, an image
-    /// file that was read). The loop puts them on the tool message; a model
-    /// known to be blind gets a note instead.
-    pub images: Vec<ImagePart>,
     /// Files produced for the user (spoken audio). Reported as
     /// [`crate::AgentEvent::Attachment`] and in [`crate::RunOutcome`].
     pub attachments: Vec<Attachment>,
@@ -30,7 +26,6 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
-            images: Vec::new(),
             attachments: Vec::new(),
         }
     }
@@ -39,14 +34,8 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: true,
-            images: Vec::new(),
             attachments: Vec::new(),
         }
-    }
-
-    pub fn with_image(mut self, image: ImagePart) -> Self {
-        self.images.push(image);
-        self
     }
 
     pub fn with_attachment(mut self, attachment: Attachment) -> Self {
@@ -160,9 +149,6 @@ pub struct ToolContext {
     /// refuse delegation past the configured depth.
     pub depth: u8,
     pub reach: Reach,
-    /// Whether the model sees images. Tools that can return an image
-    /// (`read_file` on a picture) return text instead when it is `No`.
-    pub vision: crate::vision::Vision,
     /// The user turn this call belongs to: set by the agent at the start of
     /// every run (unique within the process), shared with the helpers and
     /// scripts of that turn. 0 outside a turn. Automatic checkpoints use it
@@ -182,10 +168,6 @@ pub struct ToolContext {
     /// (`~/.ssh`, `~/.aws`, project `.env` files, `protected_paths`). The
     /// process's configuration by default.
     pub paths: oscar_approval::PathGuard,
-    /// The images attached to the user's message this turn, set by the main
-    /// agent at the start of every run and inherited by its helpers: `task`
-    /// with `images: true` forwards them to a helper.
-    pub images: std::sync::Arc<Vec<crate::message::ImagePart>>,
 }
 
 /// A fresh turn id, unique within this process (never 0).
@@ -200,12 +182,10 @@ impl ToolContext {
             workspace: workspace.into(),
             depth: 0,
             reach: Reach::Workspace,
-            vision: crate::vision::Vision::Unknown,
             turn: 0,
             request: None,
             control: None,
             paths: oscar_approval::PathGuard::process_default(),
-            images: Default::default(),
         }
     }
 
@@ -220,22 +200,15 @@ impl ToolContext {
         self
     }
 
-    pub fn with_vision(mut self, vision: crate::vision::Vision) -> Self {
-        self.vision = vision;
-        self
-    }
-
     pub fn child(&self) -> Self {
         Self {
             workspace: self.workspace.clone(),
             depth: self.depth.saturating_add(1),
             reach: self.reach.clone(),
-            vision: self.vision,
             turn: self.turn,
             request: self.request.clone(),
             control: None,
             paths: self.paths.clone(),
-            images: self.images.clone(),
         }
     }
 }

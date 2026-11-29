@@ -1,22 +1,19 @@
 //! A helper past its time limit is stopped and hands back its partial work
-//! with a structured note; `images: true` forwards the pictures of the
-//! user's message to a helper.
+//! with a structured note. Helpers no longer accept image inputs.
 
 use async_trait::async_trait;
 use oscar_core::{
-    ApprovalPrompt, Approver, Completion, CompletionRequest, Decision, DeltaSink, ImagePart,
-    Message, Provider, ProviderError, Role, StopReason, TaskTool, Tool, ToolCall, ToolContext,
-    Toolbox, Usage,
+    ApprovalPrompt, Approver, Completion, CompletionRequest, Decision, DeltaSink, Message,
+    Provider, ProviderError, Role, StopReason, TaskTool, Tool, ToolCall, ToolContext, Toolbox,
+    Usage,
 };
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The helper says something, calls a tool, then hangs on its next
-/// request; it records the images each request carried.
-struct Slow {
-    images: Mutex<Vec<usize>>,
-}
+/// request.
+struct Slow;
 
 #[async_trait]
 impl Provider for Slow {
@@ -29,8 +26,6 @@ impl Provider for Slow {
         request: CompletionRequest,
         _sink: DeltaSink,
     ) -> Result<Completion, ProviderError> {
-        let pictures: usize = request.messages.iter().map(|m| m.images.len()).sum();
-        self.images.lock().unwrap().push(pictures);
         let user = request
             .messages
             .iter()
@@ -104,9 +99,7 @@ fn tool(provider: Arc<Slow>) -> TaskTool {
 
 #[tokio::test]
 async fn a_helper_past_its_time_limit_returns_its_partial_work() {
-    let provider = Arc::new(Slow {
-        images: Mutex::default(),
-    });
+    let provider = Arc::new(Slow);
     let task = tool(provider).with_timeout(Some(Duration::from_millis(1500)));
     let started = Instant::now();
     let out = task
@@ -140,29 +133,15 @@ async fn a_helper_past_its_time_limit_returns_its_partial_work() {
     );
 }
 
-#[tokio::test]
-async fn images_reach_a_helper_only_when_asked() {
-    let provider = Arc::new(Slow {
-        images: Mutex::default(),
-    });
-    let task = tool(provider.clone());
-    let mut ctx = ToolContext::new("/work");
-    ctx.images = Arc::new(vec![ImagePart {
-        mime: "image/png".into(),
-        data: "iVBORw0KGgo=".into(),
-        source: Some("screenshot".into()),
-    }]);
-    task.run(json!({"task": "describe it", "images": true}), &ctx)
-        .await
-        .unwrap();
-    task.run(json!({"task": "describe it"}), &ctx)
-        .await
-        .unwrap();
-    let seen = provider.images.lock().unwrap().clone();
-    assert_eq!(seen.first(), Some(&1), "{seen:?}");
-    assert_eq!(seen.last(), Some(&0), "{seen:?}");
-    assert!(
-        task.spec().parameters["properties"]["images"].is_object(),
-        "the option is offered"
-    );
+#[test]
+fn helpers_do_not_offer_or_accept_image_inputs() {
+    let task = tool(Arc::new(Slow));
+    let spec = task.spec();
+    assert!(spec.parameters["properties"].get("images").is_none());
+    for args in [
+        json!({"task": "describe it", "images": true}),
+        json!({"tasks": [{"task": "describe it", "images": true}]}),
+    ] {
+        assert!(oscar_core::schema::validate(&args, &spec.parameters).is_err());
+    }
 }

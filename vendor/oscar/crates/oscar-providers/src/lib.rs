@@ -13,7 +13,6 @@ pub mod failover;
 pub mod http;
 pub mod limits;
 pub mod makers;
-pub mod moa;
 mod mock;
 pub mod models;
 pub mod models_dev;
@@ -35,7 +34,7 @@ pub use makers::maker;
 pub use mock::Mock;
 pub use models::{
     Catalog, CatalogSource, ModelEntry, cached_catalog, catalog, static_catalog, static_models,
-    verify, verify_with, vision_rule,
+    verify, verify_with,
 };
 pub use openai::{OpenAiCompat, ReasoningWire};
 pub use profiles::{Auth, Group, OAuthFlow, ProviderSpec};

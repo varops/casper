@@ -9,12 +9,25 @@
   oscar-testkit (development only), including their original tests.
 
 This is an independently maintained source snapshot, not an upstream tracking
-configuration. The inherited runtime source is initially unchanged. Its workspace
+configuration. Its workspace
 metadata/dependency definitions are supplied by Casper's root Cargo.toml.
 The original THIRD_PARTY_NOTICES.md is retained for provenance, but describes
 Oscar's complete distribution; Casper does not ship all of those components.
 Generate and review the actual Casper binary dependency notices before release.
 No upstream bundled skills or Matrix components have been adopted.
+
+## Casper modifications
+
+- Removed mixture of agents (`oscar-providers/src/moa.rs`), side questions
+  (`side.rs`), verify-on-stop (`verify.rs`), external memory providers
+  (`memory_provider.rs`), and image handling (`vision.rs`, image parts on
+  messages, tool results, helper inputs, and provider request encoding).
+  Model catalogues still record whether a model accepts images.
+- `identity.rs` is reduced to Casper's compiled-in SRE persona (`PERSONA`).
+  Neither `SOUL.md` nor project instruction files (`AGENTS.md`, `CLAUDE.md`,
+  `OSCAR.md`, `.cursorrules`, …) are loaded or discovered.
+- Tests for removed features were deleted; affected tests now check that the
+  features are absent.
 
 The approval heredoc regression tests also retain four original source files
 as fixtures under `oscar-approval/tests/fixtures/upstream/`: the dashboard's

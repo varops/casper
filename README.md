@@ -45,4 +45,9 @@ The native `start` command requires Linux; other CLI and unit checks run on macO
 
 Oscar's selected Rust crates are an independently maintained starting point,
 not a runtime dependency on an upstream checkout or service. Required notices
-remain in `vendor/oscar/`. Casper's own license has not yet been selected.
+remain in `vendor/oscar/`.
+
+## License
+
+Casper is licensed under the [Apache License 2.0](LICENSE). Code adopted from
+Oscar keeps its MIT license; see [NOTICE](NOTICE) and `vendor/oscar/`.

@@ -61,7 +61,7 @@ pub struct ModelEntry {
     /// `None` when the catalogue does not say.
     pub tools: Option<bool>,
     /// Whether the catalogue says the model accepts image input. `None`
-    /// when it does not say (see [`vision_rule`] for the fallback).
+    /// when it does not say. Catalogue metadata only; Casper sends text.
     pub vision: Option<bool>,
     /// The context window in tokens, when the catalogue says (OpenRouter's
     /// `context_length` and the like). Used to pick a fallback with a larger
@@ -243,58 +243,6 @@ fn catalogue_output(entry: &serde_json::Value, anthropic: bool) -> Option<u64> {
         .iter()
         .find_map(|path| entry.pointer(path).and_then(serde_json::Value::as_u64))
         .filter(|n| *n > 0)
-}
-
-/// Image input by model family, for catalogues that do not say. Only
-/// families whose answer is well known are listed; anything else is `None`
-/// (unknown), and images are then sent and a refusal handled.
-pub fn vision_rule(model: &str) -> Option<bool> {
-    let bare = model
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| bare.starts_with(p));
-    let has = |parts: &[&str]| parts.iter().any(|p| bare.contains(p));
-    if starts(&[
-        "gpt-3.5",
-        "o1-mini",
-        "o3-mini",
-        "gpt-oss",
-        "text-embedding",
-        "whisper",
-        "tts-",
-    ]) || starts(&[
-        "deepseek-r1",
-        "deepseek-chat",
-        "deepseek-reasoner",
-        "deepseek-coder",
-    ]) {
-        return Some(false);
-    }
-    if starts(&[
-        "claude-3",
-        "claude-opus",
-        "claude-sonnet",
-        "claude-haiku",
-        "claude-fable",
-        "gpt-4o",
-        "gpt-4.1",
-        "gpt-4-turbo",
-        "gpt-5",
-        "o3",
-        "o4",
-        "gemini",
-        "grok-4",
-        "pixtral",
-        "llava",
-        "llama-4",
-    ]) || has(&["-vl", "vision"])
-    {
-        return Some(true);
-    }
-    None
 }
 
 /// The cached catalogue for `provider` at `base`, however old, without

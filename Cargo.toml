@@ -4,7 +4,7 @@ members = ["crates/casper", "vendor/oscar/crates/*"]
 default-members = ["crates/casper"]
 
 # This license applies to the inherited Oscar crates only. Casper's own
-# package intentionally has no license declaration until a license is chosen.
+# package is Apache-2.0 (see crates/casper/Cargo.toml and LICENSE).
 [workspace.package]
 version = "0.1.31"
 edition = "2024"

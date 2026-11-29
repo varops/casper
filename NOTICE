@@ -1,0 +1,9 @@
+Casper
+Copyright 2026 The Casper Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software adapted from Oscar
+(https://gitlab.com/ArkHost/oscar-agent), Copyright (c) 2026 ArkHost,
+licensed under the MIT License. The adopted source, its original license
+text, and a list of Casper's modifications are in vendor/oscar/.
