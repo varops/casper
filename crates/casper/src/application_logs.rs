@@ -25,6 +25,11 @@ struct Position {
     offset: u64,
     anchor: String,
     dropping: bool,
+    /// Set once the tail has caught up since its last reset. Records read
+    /// before that are historical backlog stamped at ingestion time, so they
+    /// must not count as a current error burst.
+    #[serde(default)]
+    counting: bool,
 }
 
 struct Batch {
@@ -32,6 +37,8 @@ struct Batch {
     entries: Vec<JournalEntry>,
     warnings: Vec<&'static str>,
     gap: bool,
+    counted: bool,
+    complete: bool,
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -76,6 +83,7 @@ fn fresh(file: &File, policy: &str) -> Result<Position> {
         offset: 0,
         anchor: digest(&[]),
         dropping: false,
+        counting: false,
     })
 }
 
@@ -206,6 +214,7 @@ fn collect(
         position = fresh(&file, &policy)?;
     }
     file.seek(SeekFrom::Start(position.offset))?;
+    let counted = position.counting;
     let mut bytes = Vec::new();
     (&mut file)
         .take(bytes_limit as u64)
@@ -254,12 +263,15 @@ fn collect(
     position.offset += consumed as u64;
     position.anchor = anchor(&mut file, position.offset)?;
     let unread = file.metadata()?.len().saturating_sub(position.offset);
-    if rotated
-        && unread == (bytes.len() - consumed) as u64
-        && consumed < bytes_limit
-        && entries.len() < lines_limit
-        && !bytes[consumed..].contains(&b'\n')
-    {
+    // Caught up: every complete record has been consumed; at most an
+    // unterminated suffix remains.
+    let caught_up = unread == 0
+        || (unread == (bytes.len() - consumed) as u64
+            && consumed < bytes_limit
+            && entries.len() < lines_limit
+            && !bytes[consumed..].contains(&b'\n'));
+    let mut switched = false;
+    if rotated && caught_up {
         // Discard an old file's unterminated suffix before switching generations.
         if unread > 0 || position.dropping {
             gap = true;
@@ -267,16 +279,26 @@ fn collect(
         }
         if let Some(file) = current {
             position = fresh(&file, &policy)?;
+            // A rename rotation creates the replacement; its contents are new.
+            position.counting = true;
+            switched = true;
             warnings.push("rotation drained; replacement will be read next poll");
         } else {
             warnings.push("replacement log file unavailable");
         }
-    } else if unread > 0 {
-        warnings.push("backlog or partial record remains");
+    } else {
+        if caught_up && !position.dropping {
+            position.counting = true;
+        }
+        if unread > 0 {
+            warnings.push("backlog or partial record remains");
+        }
     }
     warnings.sort_unstable();
     warnings.dedup();
     Ok(Batch {
+        complete: counted && !gap && !switched && caught_up,
+        counted,
         position,
         entries,
         warnings,
@@ -284,14 +306,129 @@ fn collect(
     })
 }
 
+/// Per-source rolling error frequency. Counts live outside the shared entry
+/// table, so evidence eviction cannot undercount, and recovery needs a
+/// complete observed window plus the configured healthy polls.
+fn observe_rate(
+    tx: &rusqlite::Transaction<'_>,
+    name: &str,
+    complete: bool,
+    timestamp: i64,
+    config: &Config,
+    transitions: &mut Vec<String>,
+) -> Result<()> {
+    let key = format!("file:{name}");
+    let window = duration(&config.journal.error_window)?.as_secs() as i64;
+    let interval = duration(&config.monitoring.interval)?.as_secs() as i64;
+    let threshold = config.journal.errors_per_window;
+    let policy = format!(
+        "{window}:{threshold}:{}:{interval}",
+        config.monitoring.recovery_samples
+    );
+    let prior: Option<(i64, i64, String)> = tx
+        .query_row(
+            "SELECT since_at,last_at,policy FROM file_coverage WHERE name=?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if prior.as_ref().is_some_and(|(_, last, _)| timestamp < *last) {
+        return Ok(());
+    }
+    // Repeated or manual polls must not manufacture recovery.
+    let independent = prior
+        .as_ref()
+        .is_none_or(|(_, last, _)| timestamp - last >= interval);
+    let continuous = prior
+        .as_ref()
+        .is_some_and(|(_, last, p)| timestamp - last <= 2 * interval && *p == policy);
+    let since = match &prior {
+        Some((since, _, _)) if continuous && complete => *since,
+        _ => timestamp,
+    };
+    tx.execute(
+        "INSERT INTO file_coverage VALUES(?1,?2,?3,?4) ON CONFLICT(name)
+         DO UPDATE SET since_at=excluded.since_at,last_at=excluded.last_at,policy=excluded.policy",
+        params![name, since, timestamp, policy],
+    )?;
+    if !continuous || !complete {
+        tx.execute("DELETE FROM signals WHERE metric=?1", [&key])?;
+    }
+    tx.execute(
+        "DELETE FROM file_error_counts WHERE name=?1 AND timestamp<=?2",
+        params![name, timestamp.saturating_sub(window)],
+    )?;
+    let count: u32 = tx.query_row(
+        "SELECT COALESCE(SUM(count),0) FROM file_error_counts WHERE name=?1 AND timestamp<=?2",
+        params![name, timestamp],
+        |r| r.get(0),
+    )?;
+    let active: Option<String> = tx
+        .query_row(
+            "SELECT id FROM incidents WHERE metric=?1 AND status!='resolved'",
+            [&key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let evidence = serde_json::json!({"source":key,"errors_in_window":count,
+        "threshold":threshold,"window_seconds":window,"observed_at":timestamp,
+        "complete_since":since,"coverage_complete":complete,
+        "timestamps":"ingestion time, not parsed event time"});
+    if count >= threshold {
+        tx.execute("DELETE FROM signals WHERE metric=?1", [&key])?;
+        crate::store::journal_incident(
+            tx,
+            &key,
+            &format!("High application log error frequency: {name}"),
+            "awaiting_recovery",
+            timestamp,
+            &evidence,
+            transitions,
+        )?;
+    } else if let Some(id) = active
+        && independent
+        && complete
+        && timestamp - since >= window
+    {
+        let healthy: u32 = tx
+            .query_row("SELECT healthy FROM signals WHERE metric=?1", [&key], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(0)
+            + 1;
+        if healthy >= config.monitoring.recovery_samples {
+            tx.execute("DELETE FROM signals WHERE metric=?1", [&key])?;
+            tx.execute(
+                "UPDATE incidents SET status='resolved',updated_at=?1,resolved_at=?1,evidence=?2 WHERE id=?3",
+                params![timestamp, evidence.to_string(), id],
+            )?;
+            tx.execute(
+                "INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'incident.resolved',?2,?3)",
+                params![timestamp, id, evidence.to_string()],
+            )?;
+            transitions.push(format!("incident.resolved {id} ({key})"));
+        } else {
+            tx.execute(
+                "INSERT INTO signals VALUES(?1,0,?2,?3,?4) ON CONFLICT(metric)
+                 DO UPDATE SET healthy=excluded.healthy,last_at=excluded.last_at,policy=excluded.policy",
+                params![key, healthy, timestamp, policy],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Returns coverage warnings and incident transitions.
     pub fn collect_application_logs(
         &mut self,
         logs: &ApplicationLogs,
         timestamp: i64,
         config: &Config,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let mut warnings = Vec::new();
+        let mut transitions = Vec::new();
         let count = logs.sources.len();
         // Divide the total budget fairly to prevent noisy-source starvation.
         for source in &logs.sources {
@@ -317,6 +454,13 @@ impl Store {
                         "Application log {} unavailable (regular file and read access required)",
                         source.name
                     ));
+                    let tx = self.write()?;
+                    tx.execute("DELETE FROM file_coverage WHERE name=?1", [&source.name])?;
+                    tx.execute(
+                        "DELETE FROM signals WHERE metric=?1",
+                        [format!("file:{}", source.name)],
+                    )?;
+                    tx.commit()?;
                     continue;
                 }
             };
@@ -337,6 +481,33 @@ impl Store {
                 tx.execute("INSERT INTO activity(timestamp,event,details) VALUES(?1,'application_log.gap',?2)",
                     params![timestamp,serde_json::json!({"source":source.name,"possible_gap":true}).to_string()])?;
             }
+            let errors = batch
+                .entries
+                .iter()
+                .filter(|e| e.priority.is_some_and(|p| p <= 3))
+                .count() as i64;
+            if batch.counted && errors > 0 {
+                tx.execute(
+                    "INSERT INTO file_error_counts VALUES(?1,?2,?3) ON CONFLICT(name,timestamp)
+                     DO UPDATE SET count=count+excluded.count",
+                    params![source.name, timestamp, errors],
+                )?;
+            }
+            let before = transitions.len();
+            observe_rate(
+                &tx,
+                &source.name,
+                batch.complete,
+                timestamp,
+                config,
+                &mut transitions,
+            )?;
+            crate::investigation::queue_transitions(
+                &tx,
+                &transitions[before..],
+                config,
+                timestamp,
+            )?;
             // Shared retention must not let file traffic manufacture journal recovery.
             let evicted: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM journal_entries WHERE timestamp_us>?1 AND id NOT IN
@@ -379,7 +550,12 @@ impl Store {
                     .execute("DELETE FROM file_positions WHERE name=?1", [&name])?;
             }
         }
-        Ok(warnings)
+        // Removing a source never proves recovery; its open incident remains.
+        self.conn.execute_batch(
+            "DELETE FROM file_coverage WHERE name NOT IN (SELECT name FROM file_positions);
+             DELETE FROM file_error_counts WHERE name NOT IN (SELECT name FROM file_positions);",
+        )?;
+        Ok((warnings, transitions))
     }
 }
 
@@ -404,6 +580,87 @@ mod tests {
         store
             .collect_application_logs(&config.application_logs, timestamp, config)
             .unwrap()
+            .0
+    }
+
+    fn transitions(store: &mut Store, config: &Config, timestamp: i64) -> Vec<String> {
+        store
+            .collect_application_logs(&config.application_logs, timestamp, config)
+            .unwrap()
+            .1
+    }
+
+    fn append(path: &Path, text: &str) {
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn error_rate_ignores_initial_backlog_detects_recovers_and_reopens() {
+        let (dir, mut config) = fixture();
+        config.journal.error_window = "60s".into();
+        config.journal.errors_per_window = 3;
+        let path = config.application_logs.sources[0].path.clone();
+        fs::write(&path, "ERROR old\n".repeat(20)).unwrap();
+        let mut store = Store::open(&dir.path().join("state")).unwrap();
+        assert!(transitions(&mut store, &config, 100).is_empty());
+        append(&path, "ERROR a\nERROR b\nERROR c\n");
+        let detected = transitions(&mut store, &config, 130);
+        assert_eq!(detected.len(), 1, "{detected:?}");
+        assert!(detected[0].contains("(file:worker)"));
+        assert!(transitions(&mut store, &config, 160).is_empty());
+        assert!(transitions(&mut store, &config, 190).is_empty());
+        let resolved = transitions(&mut store, &config, 220);
+        assert!(resolved[0].starts_with("incident.resolved"), "{resolved:?}");
+
+        // A backlog beyond the line budget still detects, but blocks recovery
+        // until a fully observed window has passed.
+        config.application_logs.max_lines_per_poll = 2;
+        append(&path, &"ERROR burst\n".repeat(6));
+        assert!(transitions(&mut store, &config, 250).is_empty());
+        assert!(transitions(&mut store, &config, 280)[0].starts_with("incident.reopened"));
+        transitions(&mut store, &config, 310);
+        // Backlog drained at 310 is stamped then, so coverage counts from the
+        // incomplete poll at 280 and needs a full window to 340.
+        assert!(transitions(&mut store, &config, 340).is_empty());
+        let incident = store.incidents(None).unwrap().remove(0);
+        assert_eq!(incident.status, "awaiting_recovery");
+        assert_eq!(incident.reopen_count, 1);
+        assert!(transitions(&mut store, &config, 370)[0].starts_with("incident.resolved"));
+    }
+
+    #[test]
+    fn unavailable_or_removed_sources_never_prove_recovery() {
+        let (dir, mut config) = fixture();
+        config.journal.error_window = "60s".into();
+        config.journal.errors_per_window = 2;
+        let path = config.application_logs.sources[0].path.clone();
+        fs::write(&path, "").unwrap();
+        let mut store = Store::open(&dir.path().join("state")).unwrap();
+        poll(&mut store, &config, 100);
+        append(&path, "ERROR a\nERROR b\n");
+        assert_eq!(transitions(&mut store, &config, 130).len(), 1);
+        fs::remove_file(&path).unwrap();
+        for t in [160, 190, 220, 250] {
+            assert!(transitions(&mut store, &config, t).is_empty());
+        }
+        fs::write(&path, "").unwrap();
+        // A recreated file restarts coverage; a full window is needed again.
+        for t in [280, 310, 340] {
+            assert!(transitions(&mut store, &config, t).is_empty(), "{t}");
+        }
+        config.application_logs.sources.clear();
+        for t in [370, 400, 430] {
+            assert!(transitions(&mut store, &config, t).is_empty());
+        }
+        assert_eq!(
+            store.incidents(None).unwrap()[0].status,
+            "awaiting_recovery"
+        );
     }
 
     #[test]

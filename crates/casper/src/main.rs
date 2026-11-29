@@ -237,11 +237,13 @@ fn main() -> Result<()> {
                 } else {
                     store.journal_gap()?;
                 }
-                sample.warnings.extend(store.collect_application_logs(
+                let (file_warnings, file_transitions) = store.collect_application_logs(
                     &config.application_logs,
                     sample.timestamp,
                     &config,
-                )?);
+                )?;
+                sample.warnings.extend(file_warnings);
+                transitions.extend(file_transitions);
                 transitions.extend(store.record(&sample, &config)?);
                 for transition in transitions {
                     if cli.json {

@@ -135,8 +135,25 @@ File entries have sources `file:<name>` and share the journal entry cap and
 diagnostic retention. They are available through `logs`, `logs --errors`,
 `logs --groups`, and investigation evidence tools. File traffic that evicts
 journal-window evidence resets journal recovery coverage. Journal polls never
-establish file error-rate coverage. **Automatic file error-rate incidents,
-application log discovery, and event timestamp parsers remain future work.**
+establish file error-rate coverage.
+
+### File error-rate incidents
+
+Records marked as errors (a matching `error_pattern`, or JSON level
+fatal/critical/error) count toward a per-source incident `file:<name>`, using
+`journal.error_window` and `journal.errors_per_window`. Counts are kept per
+source and poll, outside the shared evidence table, so evidence eviction cannot
+hide them. Because timestamps are ingestion times, the backlog read before a
+source first catches up (initial configuration, truncation, or a missing
+rotated inode) is **not** counted as a burst. After catching up, records count
+even when a backlog builds, so a sustained flood is still detected.
+
+Recovery needs complete coverage for a full window followed by
+`monitoring.recovery_samples` interval-separated healthy polls. Backlogs,
+gaps, rotation switches, unavailable files, policy changes, and polls more than
+two intervals apart restart coverage. Removing a source keeps its open incident
+open. **Automatic application log discovery and event timestamp parsers remain
+future work.**
 
 ## Kernel events and error frequency
 
@@ -240,5 +257,8 @@ The same memory gate applies to all three; the idle CPU gate is below 1%.
 Fixtures remain in the printed temporary directory. Run only on the authorized
 disposable Linux VM.
 
-Docker discovery, automatic application-log discovery and rate incidents,
+The harness also checks that an initial error backlog creates no incident, that
+newly appended errors do, and that recovery is verified.
+
+Docker discovery, automatic application-log discovery,
 dependencies, and broader symptom correlation remain later milestone-2 work.

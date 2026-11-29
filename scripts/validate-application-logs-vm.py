@@ -115,6 +115,30 @@ with sqlite3.connect(state / "casper.db") as conn:
     position = conn.execute("SELECT data FROM file_positions").fetchone()[0]
     assert "synthetic" not in position
 
+# File error-rate incidents: initial backlog is not a burst; new appends are.
+rate_config = root / "rate.yaml"
+rate_state = root / "rate-state"
+rate_log = root / "rate.log"
+rate_config.write_text(
+    "monitoring:\n  interval: 1s\n  thresholds:\n"
+    "    cpu: 100\n    memory: 100\n    disk: 100\n    inodes: 100\n"
+    "services:\n  enabled: false\njournal:\n  enabled: false\n"
+    "  error_window: 5s\n  errors_per_window: 3\n"
+    "network:\n  enabled: false\napplication_logs:\n  sources:\n"
+    f"    - name: rate\n      path: {rate_log}\n      error_pattern: '^ERROR'\n"
+)
+rate_log.write_text("ERROR historical\n" * 50)
+casper("start", "--once", config_file=rate_config, state_dir=rate_state)
+assert data("incidents", config_file=rate_config, state_dir=rate_state) == []
+with rate_log.open("a") as file:
+    file.write("ERROR new-1\nERROR new-2\nERROR new-3\n")
+casper("start", "--once", config_file=rate_config, state_dir=rate_state)
+incidents = data("incidents", config_file=rate_config, state_dir=rate_state)
+assert [(i["metric"], i["status"]) for i in incidents] == [("file:rate", "awaiting_recovery")], incidents
+casper("start", "--iterations", "10", config_file=rate_config, state_dir=rate_state)
+incidents = data("incidents", config_file=rate_config, state_dir=rate_state)
+assert incidents[0]["status"] == "resolved", incidents
+print("PASS file error-rate detection ignores initial backlog, verified recovery", flush=True)
 # Three fresh processes: maximum byte budget, maximum line count, then idle at
 # the default 30s polling interval with all 16 configured file sources.
 resource_config = root / "resources.yaml"

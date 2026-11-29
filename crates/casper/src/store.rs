@@ -179,6 +179,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS file_positions (
               name TEXT PRIMARY KEY, data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS file_coverage (
+              name TEXT PRIMARY KEY, since_at INTEGER NOT NULL, last_at INTEGER NOT NULL, policy TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS file_error_counts (
+              name TEXT NOT NULL, timestamp INTEGER NOT NULL, count INTEGER NOT NULL,
+              PRIMARY KEY(name,timestamp)
+            );
         ")?;
         if version < 3 {
             conn.execute_batch("
@@ -678,7 +685,7 @@ impl Store {
     }
 }
 
-fn journal_incident(
+pub(crate) fn journal_incident(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
     summary: &str,
