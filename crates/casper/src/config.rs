@@ -16,7 +16,87 @@ pub struct Config {
     pub journal: Journal,
     pub network: Network,
     pub application_logs: ApplicationLogs,
+    pub docker: Docker,
+    pub dependencies: Dependencies,
+    pub webhook: Webhook,
     pub ai: Option<Ai>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Webhook {
+    pub url: Option<String>,
+    pub secret: Option<String>,
+    pub timeout: String,
+    /// First retry delay; doubles with each failed attempt, capped at one hour.
+    pub retry_interval: String,
+    pub max_pending: usize,
+}
+
+impl Default for Webhook {
+    fn default() -> Self {
+        Self {
+            url: None,
+            secret: None,
+            timeout: "5s".into(),
+            retry_interval: "30s".into(),
+            max_pending: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dependencies {
+    pub timeout: String,
+    pub checks: Vec<DependencyCheck>,
+    pub infer: bool,
+    pub config_paths: Vec<PathBuf>,
+    pub max_inferred: usize,
+}
+
+impl Default for Dependencies {
+    fn default() -> Self {
+        Self {
+            timeout: "3s".into(),
+            checks: Vec::new(),
+            infer: false,
+            config_paths: Vec::new(),
+            max_inferred: 64,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyCheck {
+    pub name: String,
+    /// `http`, `tcp` (`host:port`), or `statuspage` (Statuspage-style JSON).
+    pub kind: String,
+    pub target: String,
+    pub expect_status: Option<u16>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Docker {
+    pub read_only_proxy_url: Option<String>,
+    pub timeout: String,
+    pub max_containers: usize,
+    pub max_bytes_per_poll: usize,
+    pub max_log_containers: usize,
+}
+
+impl Default for Docker {
+    fn default() -> Self {
+        Self {
+            read_only_proxy_url: None,
+            timeout: "5s".into(),
+            max_containers: 64,
+            max_bytes_per_poll: 1048576,
+            max_log_containers: 4,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -25,6 +105,11 @@ pub struct ApplicationLogs {
     pub sources: Vec<LogFile>,
     pub max_bytes_per_poll: usize,
     pub max_lines_per_poll: usize,
+    /// Also tail `*.log` files that running processes hold open or that were
+    /// written recently under `discovery_roots`.
+    pub discover: bool,
+    pub discovery_roots: Vec<PathBuf>,
+    pub max_discovered: usize,
 }
 
 impl Default for ApplicationLogs {
@@ -33,6 +118,9 @@ impl Default for ApplicationLogs {
             sources: Vec::new(),
             max_bytes_per_poll: 131072,
             max_lines_per_poll: 500,
+            discover: false,
+            discovery_roots: vec!["/var/log".into()],
+            max_discovered: 8,
         }
     }
 }
@@ -45,11 +133,21 @@ pub struct LogFile {
     #[serde(default = "text_format")]
     pub format: String,
     pub error_pattern: Option<String>,
+    /// Event time parser: none (ingestion time), auto, rfc3339, clf, syslog
+    /// or unix. JSON records read their time field.
+    #[serde(default = "no_timestamp")]
+    pub timestamp: String,
 }
 
 fn text_format() -> String {
     "text".into()
 }
+
+fn no_timestamp() -> String {
+    "none".into()
+}
+
+pub const TIMESTAMP_PARSERS: [&str; 6] = ["none", "auto", "rfc3339", "clf", "syslog", "unix"];
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -212,11 +310,13 @@ pub struct InvestigationBudgets {
 impl Default for InvestigationBudgets {
     fn default() -> Self {
         Self {
-            timeout: "60s".into(),
+            // Sized from live runs of reasoning models, whose hidden
+            // reasoning counts against the output cap.
+            timeout: "120s".into(),
             model_calls: 4,
             tool_calls: 8,
-            tokens: 32000,
-            output_tokens: 2048,
+            tokens: 64000,
+            output_tokens: 8192,
             attempts: 5,
         }
     }
@@ -311,14 +411,122 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let deps = &self.dependencies;
+        if !(1..=128).contains(&deps.max_inferred)
+            || deps.config_paths.len() > 8
+            || (deps.infer && !self.network.enabled)
+            || deps.config_paths.iter().any(|p| {
+                !p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+            })
+        {
+            bail!(
+                "invalid dependency inference limits (requires network collection and absolute config paths)"
+            );
+        }
+        let mut dep_names = std::collections::BTreeSet::new();
+        let interval = duration(&self.monitoring.interval)?;
+        // A poll slower than the interval spaces samples beyond the sustained
+        // window, so failures would never count as consecutive.
+        if deps.checks.len() > 16
+            || duration(&deps.timeout)? > Duration::from_secs(5)
+            || (!deps.checks.is_empty() && duration(&deps.timeout)? >= interval)
+            || (self.docker.read_only_proxy_url.is_some()
+                && duration(&self.docker.timeout)? >= interval)
+        {
+            bail!(
+                "invalid dependency or Docker timeout (at most 5s/10s and shorter than the monitoring interval)"
+            );
+        }
+        for check in &deps.checks {
+            let valid_target = match check.kind.as_str() {
+                "http" | "statuspage" => url::Url::parse(&check.target).is_ok_and(|url| {
+                    url.host_str().is_some()
+                        && ["http", "https"].contains(&url.scheme())
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                }),
+                "tcp" => check.target.rsplit_once(':').is_some_and(|(host, port)| {
+                    let host = host
+                        .strip_prefix('[')
+                        .and_then(|h| h.strip_suffix(']'))
+                        .unwrap_or(host);
+                    port.parse::<u16>().is_ok_and(|p| p != 0)
+                        && !host.is_empty()
+                        && host.len() <= 253
+                        && !host.starts_with('-')
+                        && host
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+                }),
+                _ => false,
+            };
+            if check.name.is_empty()
+                || check.name.len() > 64
+                || !check
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                || !dep_names.insert(&check.name)
+                || check.target.len() > 2048
+                || !valid_target
+                || check
+                    .expect_status
+                    .is_some_and(|s| check.kind != "http" || !(100..=599).contains(&s))
+            {
+                bail!("invalid dependency check (name, kind, target, or expected status)");
+            }
+        }
+        let docker = &self.docker;
+        if duration(&docker.timeout)? > Duration::from_secs(10)
+            || !(1..=256).contains(&docker.max_containers)
+            || !(65536..=8388608).contains(&docker.max_bytes_per_poll)
+            || docker.max_log_containers > 8
+        {
+            bail!("invalid Docker collection limits");
+        }
+        if let Some(base) = &docker.read_only_proxy_url {
+            let url = url::Url::parse(base)
+                .map_err(|_| anyhow::anyhow!("invalid Docker read-only proxy URL"))?;
+            let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if url.host_str().is_none()
+                || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path() != "/"
+            {
+                bail!(
+                    "Docker proxy requires HTTPS (HTTP only on loopback), without credentials or a path"
+                );
+            }
+        }
         let logs = &self.application_logs;
         let mut names = std::collections::BTreeSet::new();
         let mut paths = std::collections::BTreeSet::new();
+        let most = logs.sources.len()
+            + if logs.discover {
+                logs.max_discovered
+            } else {
+                0
+            };
         if logs.sources.len() > 16
+            || logs.max_discovered > 16
+            || logs.discovery_roots.len() > 8
+            || logs.discovery_roots.iter().any(|root| {
+                !root.is_absolute()
+                    || root
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+            })
             || !(1024..=1048576).contains(&logs.max_bytes_per_poll)
             || !(1..=5000).contains(&logs.max_lines_per_poll)
-            || logs.max_bytes_per_poll < logs.sources.len() * 1024
-            || logs.max_lines_per_poll < logs.sources.len()
+            || logs.max_bytes_per_poll < most * 1024
+            || logs.max_lines_per_poll < most
         {
             bail!("invalid application log collection limits");
         }
@@ -337,6 +545,8 @@ impl Config {
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
                 || !["text", "json"].contains(&source.format.as_str())
+                || !TIMESTAMP_PARSERS.contains(&source.timestamp.as_str())
+                || source.name.starts_with("auto-")
                 || (source.format == "json" && source.error_pattern.is_some())
             {
                 bail!("invalid application log source");
@@ -421,6 +631,39 @@ impl Config {
         if self.storage.path.as_os_str().is_empty() {
             bail!("storage path cannot be empty");
         }
+        let webhook = &self.webhook;
+        if let Some(url) = &webhook.url {
+            let parsed =
+                url::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid webhook URL"))?;
+            let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if parsed.host_str().is_none()
+                || !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback))
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                bail!(
+                    "webhook URL requires HTTPS (HTTP only on loopback), without credentials, query or fragment"
+                );
+            }
+            let secret = webhook
+                .secret
+                .as_ref()
+                .context("webhook requires a signing secret")?;
+            if !(16..=256).contains(&secret.len()) {
+                bail!("webhook secret must be 16 to 256 bytes");
+            }
+            if duration(&webhook.timeout)? > Duration::from_secs(10)
+                || duration(&webhook.timeout)? >= interval
+                || duration(&webhook.retry_interval)? > Duration::from_secs(3600)
+                || !(8..=4096).contains(&webhook.max_pending)
+            {
+                bail!("invalid webhook timeout, retry interval (at most 1h), or pending limit");
+            }
+        } else if webhook.secret.is_some() {
+            bail!("webhook secret requires a webhook URL");
+        }
         if let Some(ai) = &self.ai {
             if !["openai-compatible", "anthropic"].contains(&ai.provider.as_str()) {
                 bail!("unsupported AI provider");
@@ -500,6 +743,107 @@ mod tests {
         assert_eq!(v.as_str().unwrap(), std::env::var("PATH").unwrap());
         assert!(Config::parse("storage:\n  path: ${CASPER_TEST_MISSING_7A721}").is_err());
         assert!(Config::parse("storage:\n  path: '${BROKEN'").is_err());
+    }
+    #[test]
+    fn docker_is_opt_in_and_bounded() {
+        assert!(Config::default().docker.read_only_proxy_url.is_none());
+        for value in [
+            "unix:///var/run/docker.sock",
+            "http://docker-proxy:2375",
+            "https://user:secret@example.com",
+            "https://example.com/path",
+            "https://example.com?token=secret",
+            "https://example.com#fragment",
+        ] {
+            assert!(Config::parse(&format!("docker:\n  read_only_proxy_url: '{value}'")).is_err());
+        }
+        for text in [
+            "docker:\n  timeout: 11s",
+            "docker:\n  max_containers: 257",
+            "docker:\n  max_bytes_per_poll: 8388609",
+            "docker:\n  max_log_containers: 9",
+            "docker:\n  socket: /var/run/docker.sock",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        assert!(Config::parse("docker:\n  read_only_proxy_url: http://127.0.0.1:2375").is_ok());
+        assert!(Config::parse("docker:\n  read_only_proxy_url: https://proxy.example.com").is_ok());
+    }
+    #[test]
+    fn dependency_checks_are_bounded_and_credential_free() {
+        for text in [
+            "dependencies:\n  max_inferred: 129",
+            "dependencies:\n  max_inferred: 0",
+            "dependencies:\n  config_paths: [relative]",
+            "dependencies:\n  config_paths: [/tmp/../etc/app]",
+            "dependencies:\n  infer: true\nnetwork:\n  enabled: false",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        assert!(
+            Config::parse("dependencies:\n  infer: true\n  config_paths: [/etc/app.conf]").is_ok()
+        );
+        let base = "dependencies:\n  checks:\n    - name: db\n";
+        for body in [
+            "      kind: tcp\n      target: db.internal:0",
+            "      kind: tcp\n      target: db.internal",
+            "      kind: http\n      target: https://user:pass@example.com/health",
+            "      kind: http\n      target: https://example.com/health?token=secret",
+            "      kind: http\n      target: file:///etc/passwd",
+            "      kind: statuspage\n      target: https://example.com\n      expect_status: 200",
+            "      kind: ping\n      target: example.com",
+        ] {
+            assert!(Config::parse(&format!("{base}{body}")).is_err(), "{body}");
+        }
+        assert!(Config::parse("dependencies:\n  timeout: 6s").is_err());
+        assert!(
+            Config::parse(&format!(
+                "monitoring:\n  interval: 3s\n{base}      kind: tcp\n      target: db:5432"
+            ))
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "monitoring:\n  interval: 5s\ndocker:\n  read_only_proxy_url: http://127.0.0.1:2375"
+            )
+            .is_err()
+        );
+        for body in [
+            "      kind: tcp\n      target: '[::1]:5432'",
+            "      kind: tcp\n      target: db.internal:5432",
+            "      kind: http\n      target: https://example.com/health\n      expect_status: 204",
+            "      kind: statuspage\n      target: https://status.example.com/api/v2/status.json",
+        ] {
+            assert!(Config::parse(&format!("{base}{body}")).is_ok(), "{body}");
+        }
+    }
+    #[test]
+    fn webhook_configuration_is_signed_and_bounded() {
+        assert!(Config::default().webhook.url.is_none());
+        let valid = "webhook:\n  url: http://127.0.0.1:9876/events\n  secret: 0123456789abcdef";
+        assert!(Config::parse(valid).is_ok());
+        assert!(
+            Config::parse(
+                "webhook:\n  url: https://hooks.example.com/events\n  secret: 0123456789abcdef"
+            )
+            .is_ok()
+        );
+        for text in [
+            "webhook:\n  url: http://hooks.example.com/events\n  secret: 0123456789abcdef",
+            "webhook:\n  url: https://user:pass@hooks.example.com\n  secret: 0123456789abcdef",
+            "webhook:\n  url: https://hooks.example.com/events?token=x\n  secret: 0123456789abcdef",
+            "webhook:\n  url: https://hooks.example.com/events",
+            "webhook:\n  url: https://hooks.example.com/events\n  secret: short",
+            "webhook:\n  secret: 0123456789abcdef",
+            "webhook:\n  url: https://hooks.example.com/events\n  secret: 0123456789abcdef\n  timeout: 11s",
+            "webhook:\n  url: https://hooks.example.com/events\n  secret: 0123456789abcdef\n  max_pending: 7",
+            "webhook:\n  url: https://hooks.example.com/events\n  secret: 0123456789abcdef\n  retry_interval: 2h",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        assert!(
+            Config::parse("monitoring:\n  interval: 5s\nwebhook:\n  url: https://hooks.example.com\n  secret: 0123456789abcdef").is_err()
+        );
     }
     #[test]
     fn ai_configuration_is_explicit_and_bounded() {

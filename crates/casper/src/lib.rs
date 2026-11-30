@@ -1,7 +1,13 @@
 pub mod application_logs;
 pub mod collect;
 pub mod config;
+pub mod containers;
+pub mod correlation;
+pub mod dependencies;
+pub mod dependency_discovery;
 pub mod investigation;
+pub mod log_discovery;
 pub mod network;
 pub mod operational;
 pub mod store;
+pub mod webhook;

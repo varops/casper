@@ -82,6 +82,13 @@ enum Command {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// List the persistent webhook queue, or requeue dead-lettered events.
+    Webhooks {
+        #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+        #[arg(long)]
+        retry_failed: bool,
+    },
     /// Process due queued investigations without starting monitoring.
     RetryInvestigations {
         #[arg(long, default_value="1", value_parser=clap::value_parser!(u32).range(1..=100))]
@@ -158,6 +165,7 @@ fn main() -> Result<()> {
             let _lock = monitoring_lock(&config.storage.path)?;
             let mut store = Store::open(&config.storage.path)?;
             let _investigations = casper::investigation::Worker::start(&config);
+            let _webhooks = casper::webhook::Worker::start(&config);
             let mut collector = Collector::default();
             store.save_inventory(
                 &collector.discover(config.monitoring.max_processes)?,
@@ -166,6 +174,29 @@ fn main() -> Result<()> {
             let interval = duration(&config.monitoring.interval)?;
             let discovery_interval = duration(&config.monitoring.discovery_interval)?;
             let mut last_discovery = Instant::now();
+            let mut file_logs = config.application_logs.clone();
+            let mut discovered = Vec::new();
+            let mut refresh_discovered = |store: &mut Store,
+                                          file_logs: &mut casper::config::ApplicationLogs|
+             -> Result<()> {
+                if !config.application_logs.discover {
+                    return Ok(());
+                }
+                let found = casper::log_discovery::discover(
+                    &config.application_logs,
+                    std::path::Path::new("/proc"),
+                    std::time::SystemTime::now(),
+                );
+                let names: Vec<String> = found.iter().map(|s| s.name.clone()).collect();
+                if names != discovered {
+                    store.record_discovered_logs(&found, chrono::Utc::now().timestamp())?;
+                    discovered = names;
+                }
+                file_logs.sources = config.application_logs.sources.clone();
+                file_logs.sources.extend(found);
+                Ok(())
+            };
+            refresh_discovered(&mut store, &mut file_logs)?;
             let (stop, receiver) = mpsc::channel();
             ctrlc::set_handler(move || {
                 let _ = stop.send(());
@@ -175,6 +206,26 @@ fn main() -> Result<()> {
             loop {
                 let mut sample = collector.sample(chrono::Utc::now().timestamp());
                 let mut transitions = Vec::new();
+                if !config.dependencies.checks.is_empty() {
+                    let checks = casper::dependencies::collect(&config.dependencies);
+                    if checks.iter().any(|c| c.ok.is_none()) {
+                        sample
+                            .warnings
+                            .push("Dependency check coverage incomplete".into());
+                    }
+                    sample.dependencies = Some(checks);
+                }
+                if config.docker.read_only_proxy_url.is_some() {
+                    match casper::containers::collect(&config.docker) {
+                        Ok(batch) => {
+                            sample.containers = Some(batch.containers);
+                            sample.warnings.extend(batch.warnings);
+                        }
+                        Err(_) => sample.warnings.push(
+                            "Docker proxy coverage unavailable or exceeds collection limits".into(),
+                        ),
+                    }
+                }
                 sample.boot_id = casper::collect::read_bounded(std::path::Path::new(
                     "/proc/sys/kernel/random/boot_id",
                 ))
@@ -186,7 +237,15 @@ fn main() -> Result<()> {
                         std::path::Path::new("/sys"),
                         &config.network,
                     ) {
-                        Ok(network) => {
+                        Ok(mut network) => {
+                            if config.dependencies.infer {
+                                casper::dependency_discovery::discover(
+                                    &config.dependencies,
+                                    std::path::Path::new("/proc"),
+                                    &mut network,
+                                );
+                                sample.warnings.extend(network.inference_warnings.clone());
+                            }
                             if network.dns.values().any(Option::is_none)
                                 || network
                                     .interfaces
@@ -237,11 +296,8 @@ fn main() -> Result<()> {
                 } else {
                     store.journal_gap()?;
                 }
-                let (file_warnings, file_transitions) = store.collect_application_logs(
-                    &config.application_logs,
-                    sample.timestamp,
-                    &config,
-                )?;
+                let (file_warnings, file_transitions) =
+                    store.collect_application_logs(&file_logs, sample.timestamp, &config)?;
                 sample.warnings.extend(file_warnings);
                 transitions.extend(file_transitions);
                 transitions.extend(store.record(&sample, &config)?);
@@ -270,6 +326,7 @@ fn main() -> Result<()> {
                         }
                         Err(_) => eprintln!("Casper discovery is temporarily unavailable"),
                     }
+                    refresh_discovered(&mut store, &mut file_logs)?;
                     last_discovery = Instant::now();
                 }
             }
@@ -308,6 +365,19 @@ fn main() -> Result<()> {
                 cli.json,
             )?;
         }
+        Command::Webhooks {
+            limit,
+            retry_failed,
+        } => {
+            if retry_failed {
+                let mut store = Store::open(&config.storage.path)?;
+                let requeued = store.retry_failed_webhooks(chrono::Utc::now().timestamp())?;
+                output(&serde_json::json!({"requeued":requeued}), cli.json)?;
+            } else {
+                let store = Store::read_only(&config.storage.path)?;
+                output(&store.webhooks(limit as usize)?, cli.json)?;
+            }
+        }
         Command::RetryInvestigations { limit } => {
             let ai = config.ai.as_ref().context("AI is not configured")?;
             let _lock = casper::store::investigation_lock(&config.storage.path)?;
@@ -326,6 +396,7 @@ fn main() -> Result<()> {
                         ai,
                         &claimed,
                         &config.storage.path,
+                        Some(&config),
                     )
                     .await?;
                     output(
@@ -420,6 +491,7 @@ fn investigate(
                     ai,
                     &claimed,
                     &config.storage.path,
+                    Some(config),
                 )
                 .await?;
             }

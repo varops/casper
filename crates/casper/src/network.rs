@@ -32,9 +32,13 @@ pub struct Snapshot {
     pub interfaces: Vec<Interface>,
     pub listeners: Vec<Listener>,
     pub dns: BTreeMap<String, Option<bool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_dependencies: Vec<crate::dependency_discovery::Endpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inference_warnings: Vec<String>,
 }
 
-fn endpoint(text: &str, ipv6: bool) -> Result<(IpAddr, u16)> {
+pub(crate) fn endpoint(text: &str, ipv6: bool) -> Result<(IpAddr, u16)> {
     let (address, port) = text.split_once(':').context("invalid socket endpoint")?;
     let port = u16::from_str_radix(port, 16)?;
     let address = if ipv6 {
@@ -170,6 +174,8 @@ pub fn collect(proc_root: &Path, sys_root: &Path, config: &Network) -> Result<Sn
         interfaces,
         listeners,
         dns,
+        inferred_dependencies: Vec::new(),
+        inference_warnings: Vec::new(),
     })
 }
 

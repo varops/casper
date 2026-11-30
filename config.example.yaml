@@ -37,16 +37,47 @@ network:
 # JSON Lines retain only message and recognized level, never other fields.
 application_logs:
   sources: []
+  discover: false            # opt-in: open-by-process and recent *.log files
+  discovery_roots: [/var/log]
+  max_discovered: 8          # additional sources, at most 16
   max_bytes_per_poll: 131072
   max_lines_per_poll: 500
 #  sources:
 #    - name: worker
 #      path: /var/log/worker/application.log
 #      format: json
+#      timestamp: auto       # default none; auto/rfc3339/clf/syslog/unix
 #    - name: proxy
 #      path: /var/log/proxy/error.log
 #      format: text
 #      error_pattern: '(?i)\b(error|fatal)\b'  # optional, heuristic
+
+# Opt-in external dependency checks (tcp, http, statuspage); at most 16.
+# dependencies:
+#   timeout: 3s
+#   infer: false             # passive endpoints only, never auto-probed
+#   config_paths: []          # up to 8 explicit readable regular files
+#   max_inferred: 64          # at most 128; requires network.enabled
+#   checks:
+#     - {name: db, kind: tcp, target: 'db.internal:5432'}
+#     - {name: api, kind: http, target: 'https://api.example.com/health'}
+
+# Opt-in Docker monitoring through a read-only proxy (never the Docker socket).
+# docker:
+#   read_only_proxy_url: http://127.0.0.1:2375
+#   timeout: 5s
+#   max_containers: 64
+#   max_bytes_per_poll: 1048576
+#   max_log_containers: 4
+
+# Optional: POST versioned incident/investigation events to your endpoint.
+# Persisted in SQLite, at-least-once, HMAC-signed; never blocks monitoring.
+# webhook:
+#   url: https://example.com/casper-events
+#   secret: ${CASPER_WEBHOOK_SECRET}   # 16-256 bytes; signs every delivery
+#   timeout: 5s
+#   retry_interval: 30s                # doubles to a one-hour ceiling
+#   max_pending: 1024
 
 # Optional: sends retained, best-effort redacted diagnostic evidence to this
 # provider for incidents and explicit questions. Use your own model and key.
@@ -56,9 +87,9 @@ application_logs:
 #   base_url: https://api.openai.com/v1
 #   api_key: ${CASPER_API_KEY}
 #   budgets:
-#     timeout: 60s
+#     timeout: 120s
 #     model_calls: 4
 #     tool_calls: 8
-#     tokens: 32000
-#     output_tokens: 2048
+#     tokens: 64000
+#     output_tokens: 8192        # reasoning models count hidden reasoning here
 #     attempts: 5

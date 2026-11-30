@@ -27,6 +27,8 @@ pub struct Incident {
     pub evidence: serde_json::Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related_incidents: Vec<Incident>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<crate::correlation::Link>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,7 +72,11 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)?;
-    let meta = file.metadata()?;
+    check_private_file(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn check_private_file(meta: &fs::Metadata) -> Result<()> {
     if !meta.is_file()
         || meta.uid() != rustix::process::getuid().as_raw()
         || meta.mode() & 0o077 != 0
@@ -78,7 +84,19 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     {
         bail!("state files must be private regular files owned by the current user");
     }
-    Ok(file)
+    Ok(())
+}
+
+/// Validate the database file without ever opening it outside SQLite. Closing
+/// a descriptor opened outside SQLite's VFS releases every POSIX lock this
+/// process holds on the inode (POSIX locks are per-process), which can tear a
+/// concurrent checkpoint or recovery in another connection.
+fn check_database_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).context("cannot inspect state database")?;
+    if meta.file_type().is_symlink() {
+        bail!("state files must be private regular files owned by the current user");
+    }
+    check_private_file(&meta)
 }
 
 pub struct MonitoringLock(File);
@@ -119,17 +137,28 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         secure_directory(path, true)?;
         let db = path.join("casper.db");
-        private_file(&db, true)?;
+        if db.exists() {
+            check_database_file(&db)?;
+        } else {
+            // The file cannot exist elsewhere yet, so no process holds locks
+            // on it; creating it here fixes ownership and mode before SQLite
+            // first opens it (SQLite gives WAL sidecar files the same mode).
+            drop(private_file(&db, true)?);
+        }
         let conn = Connection::open(db)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Per-connection pragmas apply to every open; the schema version and
+        // journal mode are persisted in the database itself.
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 5 {
+        if version > 7 {
             bail!("database schema is newer than this Casper version");
         }
-        conn.execute_batch("
+        // The migration batch runs only when the schema predates this binary;
+        // running it on every open would dirty page 1 on each worker cycle.
+        if version < 7 {
+            conn.execute_batch("
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
-            PRAGMA foreign_keys=ON;
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS inventory (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS samples (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, data TEXT NOT NULL);
@@ -186,20 +215,46 @@ impl Store {
               name TEXT NOT NULL, timestamp INTEGER NOT NULL, count INTEGER NOT NULL,
               PRIMARY KEY(name,timestamp)
             );
+            CREATE TABLE IF NOT EXISTS container_state (
+              id TEXT PRIMARY KEY, restarts TEXT NOT NULL, last_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS webhook_outbox (
+              id TEXT PRIMARY KEY, source TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
+              payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL, next_at INTEGER NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending', last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS webhook_due ON webhook_outbox(status,next_at);
+            CREATE TABLE IF NOT EXISTS webhook_cursor (
+              id INTEGER PRIMARY KEY CHECK(id=1), activity_id INTEGER NOT NULL
+            );
         ")?;
-        if version < 3 {
-            conn.execute_batch("
+            if version < 3 {
+                conn.execute_batch("
                 ALTER TABLE journal_entries ADD COLUMN source TEXT NOT NULL DEFAULT 'host';
                 UPDATE journal_entries SET source=unit WHERE unit IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS journal_source_time ON journal_entries(source,timestamp_us);
-                INSERT OR REPLACE INTO operational_snapshot
+                INSERT OR REPLACE INTO operational_snapshot(id,sample_id,services,network)
                   SELECT 1,id,COALESCE(json_extract(data,'$.services'),'null'),'null'
                   FROM samples ORDER BY id DESC LIMIT 1;
                 UPDATE samples SET data=json_remove(data,'$.services')
                   WHERE json_type(data,'$.services') IS NOT NULL;
             ")?;
+            }
+            let has_containers: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operational_snapshot') WHERE name='containers')",
+            [], |r| r.get(0))?;
+            if !has_containers {
+                conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN containers TEXT NOT NULL DEFAULT 'null';")?;
+            }
+            let has_dependencies: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operational_snapshot') WHERE name='dependencies')",
+            [], |r| r.get(0))?;
+            if !has_dependencies {
+                conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN dependencies TEXT NOT NULL DEFAULT 'null';")?;
+            }
+            conn.execute_batch("PRAGMA user_version=7; COMMIT;")?;
         }
-        conn.execute_batch("PRAGMA user_version=5; COMMIT;")?;
         Ok(Self { conn })
     }
 
@@ -255,18 +310,24 @@ impl Store {
             services: None,
             boot_id: sample.boot_id.clone(),
             network: None,
+            containers: None,
+            dependencies: None,
         };
         tx.execute(
             "INSERT INTO samples(timestamp,data) VALUES(?1,?2)",
             params![sample.timestamp, serde_json::to_string(&compact)?],
         )?;
         tx.execute(
-            "INSERT INTO operational_snapshot VALUES(1,?1,?2,?3) ON CONFLICT(id)
-            DO UPDATE SET sample_id=excluded.sample_id,services=excluded.services,network=excluded.network",
+            "INSERT INTO operational_snapshot(id,sample_id,services,network,containers,dependencies)
+            VALUES(1,?1,?2,?3,?4,?5) ON CONFLICT(id)
+            DO UPDATE SET sample_id=excluded.sample_id,services=excluded.services,network=excluded.network,
+            containers=excluded.containers,dependencies=excluded.dependencies",
             params![
                 tx.last_insert_rowid(),
                 serde_json::to_string(&sample.services)?,
-                serde_json::to_string(&sample.network)?
+                serde_json::to_string(&sample.network)?,
+                serde_json::to_string(&sample.containers)?,
+                serde_json::to_string(&sample.dependencies)?
             ],
         )?;
         let mut transitions = Vec::new();
@@ -420,6 +481,8 @@ impl Store {
             tx.execute("DELETE FROM signals WHERE metric LIKE 'service:%'", [])?;
         }
         observe_network(&tx, sample, config, &mut transitions)?;
+        observe_containers(&tx, sample, config, &mut transitions)?;
+        observe_dependencies(&tx, sample, config, &mut transitions)?;
         tx.execute(
             "DELETE FROM samples WHERE timestamp < ?1",
             [sample.timestamp.saturating_sub(retention)],
@@ -563,6 +626,7 @@ impl Store {
         {
             inventory.services = sample.services;
             inventory.network = sample.network;
+            inventory.containers = sample.containers;
         }
         Ok(inventory)
     }
@@ -570,17 +634,29 @@ impl Store {
         let version: u32 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let query = if version >= 3 {
-            "SELECT s.data,o.services,o.network FROM samples s LEFT JOIN operational_snapshot o
+        let query = if version >= 6 {
+            "SELECT s.data,o.services,o.network,o.containers,o.dependencies FROM samples s LEFT JOIN operational_snapshot o
+             ON o.id=1 AND o.sample_id=s.id ORDER BY s.id DESC LIMIT 1"
+        } else if version >= 3 {
+            "SELECT s.data,o.services,o.network,NULL,NULL FROM samples s LEFT JOIN operational_snapshot o
              ON o.id=1 AND o.sample_id=s.id ORDER BY s.id DESC LIMIT 1"
         } else {
-            "SELECT data,NULL,NULL FROM samples ORDER BY id DESC LIMIT 1"
+            "SELECT data,NULL,NULL,NULL,NULL FROM samples ORDER BY id DESC LIMIT 1"
         };
-        let row: Option<(String, Option<String>, Option<String>)> = self
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = self
             .conn
-            .query_row(query, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row(query, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .optional()?;
-        let Some((data, services, network)) = row else {
+        let Some((data, services, network, containers, dependencies)) = row else {
             return Ok(None);
         };
         let mut sample: Sample = serde_json::from_str(&data)?;
@@ -589,6 +665,12 @@ impl Store {
         }
         if let Some(network) = network {
             sample.network = serde_json::from_str(&network)?;
+        }
+        if let Some(containers) = containers {
+            sample.containers = serde_json::from_str(&containers)?;
+        }
+        if let Some(dependencies) = dependencies {
+            sample.dependencies = serde_json::from_str(&dependencies)?;
         }
         Ok(Some(sample))
     }
@@ -614,6 +696,7 @@ impl Store {
                 resolved_at: r.get(7)?,
                 reopen_count: r.get(8)?,
                 related_incidents: Vec::new(),
+                correlation: None,
                 evidence: serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(9)?)
                     .map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
@@ -627,39 +710,59 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn grouped_incidents(&self) -> Result<Vec<Incident>> {
-        let mut incidents = self.incidents(None)?;
-        // Prefer an active symptom over a resolved one, and a service failure
-        // over its journal burst. This is association, not inferred causality.
-        incidents.sort_by_key(|i| {
-            (
-                i.status == "resolved",
-                !i.metric.starts_with("service:"),
-                std::cmp::Reverse(i.updated_at),
-            )
-        });
-        let mut groups: Vec<Incident> = Vec::new();
-        for incident in incidents {
-            let unit = incident.metric.strip_prefix("service:").or_else(|| {
-                incident
-                    .metric
-                    .strip_prefix("journal:")
-                    .filter(|s| s.ends_with(".service"))
-            });
-            let root = unit.and_then(|unit| {
-                groups.iter_mut().find(|root| {
-                    (root.metric == format!("service:{unit}")
-                        || root.metric == format!("journal:{unit}"))
-                        && root.updated_at.abs_diff(incident.updated_at) <= 60
-                })
-            });
-            if let Some(root) = root {
-                root.related_incidents.push(incident);
-            } else {
-                groups.push(incident);
-            }
+        let incidents = self.incidents(None)?;
+        if !incidents
+            .iter()
+            .any(|i| i.metric.starts_with("dependency:"))
+        {
+            return Ok(crate::correlation::group(incidents, &[]));
         }
-        groups.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
-        Ok(groups)
+        let version: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let source = if version >= 3 {
+            "source"
+        } else {
+            "COALESCE(unit,'host')"
+        };
+        // Read only the relevant bounded evidence, not every retained log.
+        let mut logs = Vec::new();
+        for incident in incidents.iter().filter(|i| {
+            i.metric.starts_with("service:")
+                || i.metric.starts_with("journal:") && i.metric.ends_with(".service")
+        }) {
+            let unit = incident.metric.split_once(':').unwrap().1;
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT cursor,timestamp_us,priority,unit,message,error_group,{source} FROM journal_entries
+                 WHERE {source}=?1 AND priority<=3 AND timestamp_us BETWEEN ?2 AND ?3
+                 ORDER BY timestamp_us DESC LIMIT 32"))?;
+            let rows = statement.query_map(
+                params![
+                    unit,
+                    incident
+                        .updated_at
+                        .saturating_sub(60)
+                        .saturating_mul(1_000_000),
+                    incident
+                        .updated_at
+                        .saturating_add(60)
+                        .saturating_mul(1_000_000)
+                ],
+                |r| {
+                    Ok(JournalEntry {
+                        cursor: r.get(0)?,
+                        timestamp_us: r.get(1)?,
+                        priority: r.get(2)?,
+                        unit: r.get(3)?,
+                        message: r.get(4)?,
+                        group: r.get(5)?,
+                        source: r.get(6)?,
+                    })
+                },
+            )?;
+            logs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(crate::correlation::group(incidents, &logs))
     }
     pub fn activity(&self, limit: usize) -> Result<Vec<Activity>> {
         let mut statement = self.conn.prepare(
@@ -950,6 +1053,140 @@ fn observe_network(
     Ok(())
 }
 
+fn observe_dependencies(
+    tx: &rusqlite::Transaction<'_>,
+    sample: &Sample,
+    config: &Config,
+    transitions: &mut Vec<String>,
+) -> Result<()> {
+    let checks = sample.dependencies.as_deref().unwrap_or_default();
+    let keys: Vec<String> = tx
+        .prepare("SELECT metric FROM signals WHERE metric LIKE 'dependency:%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in keys {
+        if !checks
+            .iter()
+            .any(|c| key == format!("dependency:{}", c.name))
+        {
+            tx.execute("DELETE FROM signals WHERE metric=?1", [key])?;
+        }
+    }
+    for check in checks {
+        observe_state(
+            tx,
+            &Observation {
+                key: format!("dependency:{}", check.name),
+                failed: check.ok.map(|ok| !ok),
+                summary: format!(
+                    "Sustained dependency failure: {} ({})",
+                    check.name, check.kind
+                ),
+                evidence: serde_json::json!({"source":"dependency_check","check":check}),
+            },
+            sample.timestamp,
+            config,
+            transitions,
+        )?;
+    }
+    Ok(())
+}
+
+fn observe_containers(
+    tx: &rusqlite::Transaction<'_>,
+    sample: &Sample,
+    config: &Config,
+    transitions: &mut Vec<String>,
+) -> Result<()> {
+    let containers = sample.containers.as_deref().unwrap_or_default();
+    let keys: Vec<String> = tx
+        .prepare("SELECT metric FROM signals WHERE metric LIKE 'container:%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in keys {
+        if !containers.iter().any(|c| {
+            key == format!("container:state:{}", c.id)
+                || key == format!("container:restarts:{}", c.id)
+        }) {
+            tx.execute("DELETE FROM signals WHERE metric=?1", [key])?;
+        }
+    }
+    let ids: Vec<String> = tx
+        .prepare("SELECT id FROM container_state")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        if !containers
+            .iter()
+            .any(|c| c.id == id && c.restarts.is_some())
+        {
+            tx.execute("DELETE FROM container_state WHERE id=?1", [id])?;
+        }
+    }
+    let interval = duration(&config.monitoring.interval)?.as_secs() as i64;
+    for container in containers {
+        let evidence = serde_json::json!({"source":"docker_read_only_proxy","container":container});
+        observe_state(
+            tx,
+            &Observation {
+                key: format!("container:state:{}", container.id),
+                failed: container.failed(),
+                summary: format!("Sustained Docker container failure: {}", container.name),
+                evidence: evidence.clone(),
+            },
+            sample.timestamp,
+            config,
+            transitions,
+        )?;
+        let mut restart_failed = None;
+        if let Some(restarts) = container.restarts {
+            let prior: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT restarts,last_at FROM container_state WHERE id=?1",
+                    [&container.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if prior
+                .as_ref()
+                .is_none_or(|(_, last)| sample.timestamp - *last >= interval)
+            {
+                if let Some((old, last)) = &prior {
+                    let old: u64 = old.parse()?;
+                    if sample.timestamp - *last <= 2 * interval && restarts >= old {
+                        restart_failed = Some(restarts > old);
+                        if restarts > old {
+                            tx.execute("INSERT INTO activity(timestamp,event,details) VALUES(?1,'container.restarted',?2)",
+                                params![sample.timestamp,serde_json::json!({"id":container.id,"name":container.name,
+                                    "automatic_restarts":restarts-old,"total_automatic_restarts":restarts}).to_string()])?;
+                        }
+                    }
+                }
+                tx.execute("INSERT INTO container_state VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET restarts=excluded.restarts,last_at=excluded.last_at",
+                    params![container.id,restarts.to_string(),sample.timestamp])?;
+            }
+        } else {
+            tx.execute("DELETE FROM container_state WHERE id=?1", [&container.id])?;
+        }
+        observe_state(
+            tx,
+            &Observation {
+                key: format!("container:restarts:{}", container.id),
+                failed: restart_failed,
+                summary: format!(
+                    "Sustained Docker automatic restart increments: {}",
+                    container.name
+                ),
+                evidence,
+            },
+            sample.timestamp,
+            config,
+            transitions,
+        )?;
+    }
+    Ok(())
+}
+
 fn observe_service(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
@@ -1084,11 +1321,186 @@ mod tests {
     }
 
     #[test]
+    fn dependency_failures_detect_recover_and_unknown_never_resolves() {
+        let (_dir, mut store, config) = setup();
+        let status = |ok: Option<bool>| crate::dependencies::Status {
+            name: "db".into(),
+            kind: "tcp".into(),
+            target: "db.internal:5432".into(),
+            ok,
+            latency_ms: Some(1),
+            status_code: None,
+            indicator: None,
+            error: ok.is_some_and(|ok| !ok).then(|| "connect".into()),
+        };
+        let mut sample = sample(30, None);
+        for (t, ok) in [(30, Some(false)), (60, Some(false))] {
+            sample.timestamp = t;
+            sample.dependencies = Some(vec![status(ok)]);
+            store.record(&sample, &config).unwrap();
+        }
+        let incident = store.incidents(None).unwrap().remove(0);
+        assert_eq!(incident.metric, "dependency:db");
+        assert_eq!(incident.evidence["check"]["error"], "connect");
+        for (t, deps) in [
+            (90, Some(vec![status(Some(true))])),
+            (120, Some(vec![status(None)])),
+            (150, Some(vec![status(Some(true))])),
+            (180, None),
+            (210, Some(vec![])),
+            (240, Some(vec![status(Some(true))])),
+        ] {
+            sample.timestamp = t;
+            sample.dependencies = deps;
+            store.record(&sample, &config).unwrap();
+            assert_eq!(
+                store.incidents(None).unwrap()[0].status,
+                "awaiting_recovery",
+                "{t}"
+            );
+        }
+        sample.timestamp = 270;
+        store.record(&sample, &config).unwrap();
+        assert_eq!(store.incidents(None).unwrap()[0].status, "resolved");
+        assert_eq!(
+            store.latest().unwrap().unwrap().dependencies.unwrap()[0].ok,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn container_lifecycle_requires_complete_present_recovery() {
+        let (dir, mut store, config) = setup();
+        let container = crate::containers::Container {
+            id: "a".repeat(64),
+            name: "/worker".into(),
+            image: "fixture".into(),
+            state: Some("running".into()),
+            health: Some("unhealthy".into()),
+            exit_code: Some(0),
+            oom_killed: Some(false),
+            restarts: Some(0),
+            logs: Some(vec!["failure token=[REDACTED]".into()]),
+        };
+        let mut sample = sample(30, None);
+        sample.containers = Some(vec![container]);
+        store.record(&sample, &config).unwrap();
+        sample.timestamp = 31;
+        store.record(&sample, &config).unwrap();
+        assert!(store.incidents(None).unwrap().is_empty());
+        for (t, restarts) in [(60, 1), (90, 2)] {
+            sample.timestamp = t;
+            sample.containers.as_mut().unwrap()[0].restarts = Some(restarts);
+            store.record(&sample, &config).unwrap();
+        }
+        assert_eq!(store.incidents(None).unwrap().len(), 2);
+        let state_id = store
+            .incidents(None)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.metric.starts_with("container:state:"))
+            .unwrap()
+            .id;
+        drop(store);
+        let mut store = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(
+            store
+                .latest()
+                .unwrap()
+                .unwrap()
+                .containers
+                .as_ref()
+                .unwrap()[0]
+                .restarts,
+            Some(2)
+        );
+        sample.containers.as_mut().unwrap()[0].health = Some("healthy".into());
+        for t in [120, 150] {
+            sample.timestamp = t;
+            if t == 150 {
+                sample.containers.as_mut().unwrap()[0].state = None;
+                sample.containers.as_mut().unwrap()[0].restarts = None;
+            }
+            store.record(&sample, &config).unwrap();
+        }
+        sample.containers.as_mut().unwrap()[0].state = Some("running".into());
+        sample.containers.as_mut().unwrap()[0].restarts = Some(2);
+        sample.timestamp = 180;
+        store.record(&sample, &config).unwrap();
+        assert_eq!(
+            store.incidents(Some(&state_id)).unwrap()[0].status,
+            "awaiting_recovery"
+        );
+        let saved = sample.containers.take();
+        for t in [210, 240] {
+            sample.timestamp = t;
+            sample.containers = if t == 210 { None } else { Some(vec![]) };
+            store.record(&sample, &config).unwrap();
+        }
+        sample.containers = saved;
+        for t in [270, 300, 330] {
+            sample.timestamp = t;
+            store.record(&sample, &config).unwrap();
+        }
+        assert!(
+            store
+                .incidents(None)
+                .unwrap()
+                .iter()
+                .all(|i| i.status == "resolved")
+        );
+        sample.containers.as_mut().unwrap()[0].health = Some("unhealthy".into());
+        for t in [360, 390] {
+            sample.timestamp = t;
+            store.record(&sample, &config).unwrap();
+        }
+        let reopened = store.incidents(Some(&state_id)).unwrap().remove(0);
+        assert_eq!(reopened.reopen_count, 1);
+        assert_eq!(
+            reopened.evidence["container"]["logs"][0],
+            "failure token=[REDACTED]"
+        );
+        let restarts: Vec<_> = store
+            .activity(100)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.event == "container.restarted")
+            .collect();
+        assert_eq!(restarts.len(), 2);
+        assert_eq!(restarts[0].details["automatic_restarts"], 1);
+        let bytes: i64 = store
+            .conn
+            .query_row("SELECT max(length(data)) FROM samples", [], |r| r.get(0))
+            .unwrap();
+        assert!(bytes < 1024);
+    }
+
+    #[test]
+    fn schema_five_migration_preserves_evidence() {
+        let (dir, mut store, config) = setup();
+        for t in [30, 60] {
+            store.record(&service_sample(t, true, 0), &config).unwrap();
+        }
+        let id = store.incidents(None).unwrap()[0].id.clone();
+        store.conn.execute_batch("ALTER TABLE operational_snapshot DROP COLUMN containers; ALTER TABLE operational_snapshot DROP COLUMN dependencies; DROP TABLE container_state; PRAGMA user_version=5;").unwrap();
+        drop(store);
+        let old = Store::read_only(&dir.path().join("state")).unwrap();
+        assert!(old.latest().unwrap().unwrap().containers.is_none());
+        assert_eq!(old.latest().unwrap().unwrap().services.unwrap().len(), 1);
+        drop(old);
+        let store = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(store.incidents(None).unwrap()[0].id, id);
+        assert!(store.latest().unwrap().unwrap().containers.is_none());
+    }
+
+    #[test]
     fn network_state_detects_recovers_and_breaks_evidence_on_gaps_and_resets() {
         let (_dir, mut s, c) = setup();
         let mut sample = sample(30, None);
         sample.boot_id = Some("boot1".into());
         sample.network = Some(crate::network::Snapshot {
+            inferred_dependencies: Vec::new(),
+            inference_warnings: Vec::new(),
             interfaces: vec![crate::network::Interface {
                 name: "eth0".into(),
                 admin_up: true,
@@ -1312,6 +1724,8 @@ mod tests {
             services: None,
             boot_id: None,
             network: None,
+            containers: None,
+            dependencies: None,
         }
     }
     fn setup() -> (tempfile::TempDir, Store, Config) {
@@ -1391,6 +1805,7 @@ mod tests {
             "test.service"
         );
         assert_eq!(old.logs(10, true).unwrap()[0].source, "host");
+        assert_eq!(old.grouped_incidents().unwrap()[0].id, id);
         drop(old);
         let s = Store::open(&dir.path().join("state")).unwrap();
         assert_eq!(s.incidents(None).unwrap()[0].id, id);
@@ -1521,7 +1936,18 @@ mod tests {
             s.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            7
+        );
+        // Migration also creates the webhook queue on older databases.
+        assert_eq!(
+            s.conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('webhook_outbox','webhook_cursor')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
         );
     }
     #[test]

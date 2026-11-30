@@ -21,6 +21,57 @@ fn data(dir: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn real_cli_discovers_timestamps_and_preserves_discovered_cursors_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("api.log");
+    let held = root.join("outside/held.log");
+    fs::create_dir(root.join("outside")).unwrap();
+    fs::write(&held, "ERROR held by process\n").unwrap();
+    let _open = fs::File::open(&held).unwrap(); // discovered through our /proc fd
+    let time = chrono::Utc::now() - chrono::Duration::seconds(120);
+    fs::write(
+        &path,
+        format!(
+            "{{\"msg\":\"historical error\",\"severity\":\"error\",\"timestamp\":\"{}\"}}\n",
+            time.to_rfc3339()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("auth.log"), "ERROR must not read\n").unwrap();
+    fs::write(root.join("config.yaml"), format!(
+        "monitoring:\n  thresholds: {{cpu: 100, memory: 100, disk: 100, inodes: 100}}\nservices: {{enabled: false}}\njournal: {{enabled: false}}\nnetwork: {{enabled: false}}\napplication_logs:\n  discover: true\n  discovery_roots: ['{}']\n  max_discovered: 16\n", root.display()
+    )).unwrap();
+    for _ in 0..2 {
+        let out = run(&root, &["start", "--once"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    let logs = data(&root, &["logs"]);
+    let historical: Vec<_> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["message"] == "historical error")
+        .collect();
+    assert_eq!(historical.len(), 1, "restart must not duplicate the cursor");
+    assert_eq!(historical[0]["timestamp_us"], time.timestamp_micros());
+    assert!(
+        logs.as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["message"] == "ERROR held by process")
+    );
+    assert!(!logs.to_string().contains("must not read"));
+    assert!(
+        data(&root, &["history"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["event"] == "application_log.discovered")
+    );
+}
+
+#[test]
 fn real_cli_file_tail_restart_rotation_truncation_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker.log");

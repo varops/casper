@@ -21,8 +21,8 @@ details live in [the implementation plan](implementation-plan.md) and
 - [x] Decide which harness features to keep (see decisions 8–11)
 - [x] Remove `moa`, `side`, `verify`, `memory_provider`, `vision`, and project-file loading (512 remaining harness tests pass on Debian trixie)
 - [x] Remove the leftover `vision_analyze` approval gate and alias
-- [ ] Bring in the harness's state, gateway, cron, and tools crates
-- [ ] Generate Casper's own third-party notices for the shipped binary
+- [x] Bring in the harness's state, gateway, cron, and tools crates (Linux ARM64 and amd64 harness suites: 893 passed, 8 ignored each)
+- [x] Generate Casper's own third-party notices for the shipped binary (148 crates, both Linux targets; enforced in the Docker test stage)
 
 ## 2. Monitoring foundation (milestone 1)
 
@@ -39,53 +39,72 @@ details live in [the implementation plan](implementation-plan.md) and
 ## 3. Operational discovery and evidence (milestone 2)
 
 - [x] systemd services: discovery, failures, restarts (validated on the Ubuntu 24.04 VM)
-- [ ] Docker containers through a read-only proxy: health, exit codes, logs
+- [x] Docker containers through a read-only proxy: health, exit codes, restarts, redacted failure logs (real Docker 29 + docker-socket-proxy on the VM; Casper as `nobody` without socket access)
 - [x] Listening ports, interface carrier/error counters, and opt-in host resolver probes (real veth/link and resolver failures validated on the VM; error-counter increments covered by fixtures)
 - [x] journald logs with persisted cursors, invalid-cursor recovery, and bounded backlog
 - [x] Kernel event signatures: OOM, block I/O, filesystem, and hardware errors (real cgroup OOM on VM; other signatures covered by fixtures)
 - [x] Opt-in application log files with persisted cursors, rotation draining, truncation detection, and bounded redacted evidence (Linux CLI and VM validated)
-- [ ] Automatic application-log discovery and event timestamp parsers
+- [x] Automatic application-log discovery and event timestamp parsers (Linux CLI and VM: process-held/recent logs, exclusions, parsed times, restart cursors; 32-source maximum: 0.58% idle CPU / 10.81 MiB RSS)
 - [x] File error-rate incidents with independent, coverage-aware recovery (initial backlog not counted; VM validated)
 - [x] Error grouping and best-effort redaction of retained journal and application-file messages
 - [x] Per-source journal error-frequency incidents with coverage-aware recovery and reopening
 - [x] Compact latest operational snapshots; migrate schemas 1/2 without losing incidents or journal evidence (VM: 10,000 samples with 172 services, 299.7 MB → 2.05 MB retained sample JSON; 278-byte maximum sample)
-- [ ] External dependencies: configured, inferred, status pages, connectivity checks
+- [x] External dependencies: configured TCP/HTTP connectivity and status-page checks (real firewall failure and recovery on the VM)
+- [x] Inferred external dependencies (passive listeners/connections/config endpoints; Linux CLI and VM verify no automatic probes; maximum inventory/files: 0.41% idle CPU / 8.37 MiB RSS)
 - [x] Group service failures and journal bursts from the same unit under one primary, preserving individual IDs and recovery
-- [ ] Broader causal correlation across kernel, network, dependencies, and services
+- [x] Broader causal correlation across kernel, network, dependencies, and services (evidence-backed hypotheses, not confirmed causes; OOM/DNS fixtures and real VM service/journal/dependency links with independent recovery)
 
 Kernel incidents remain open for review; there is not yet a manual-resolution command.
 
 ## 4. AI investigation (milestone 3)
 
-- [x] Wire in the OpenAI-compatible and Anthropic providers (mock HTTP contracts; live endpoints untested)
+- [x] Wire in the OpenAI-compatible and Anthropic providers (mock HTTP contracts and live endpoints verified)
 - [x] Read-only diagnostic tools over retained current and historical evidence
 - [x] Time, token, model-call, and tool-call budgets
 - [x] Structured diagnoses separating facts, hypotheses, and uncertainty, with checked evidence references
 - [x] Queue and retry investigations during provider outages, persisted across restarts
 - [x] `casper ask`, `investigate`, `investigations`, and `retry-investigations` commands
-- [ ] Live provider testing with user-supplied credentials
-- [ ] Fresh read-only probes during an investigation (currently retained evidence only)
+- [x] Live provider testing with user-supplied credentials (OpenRouter `google/gemini-4-neon` and Anthropic `claude-haiku-5-5`: ask, automatic incident investigation, failed-unit detection; all six pass with default budgets)
+- [x] Fresh read-only probes during an investigation (five bounded probes over configured collectors; VM verifies retained monitoring state is unchanged)
 
-Latest validation: 51 Casper tests on macOS, 58 on Linux plus 161 provider tests,
-fmt/clippy clean. All four disposable-VM harnesses pass; the application-file
-harness was rerun on the final binary after reusing the existing SHA-256 dependency.
-With 16 configured files, final idle use is 0.45% CPU / 8.50 MiB RSS at the default
-30s interval. Fresh maximum-budget polls take 0.23s / 10.22 MiB RSS (1 MiB byte
-budget) and 0.35s / 10.60 MiB RSS (5,000-line budget, 4,992 after equal division).
-The operational, detection, and investigation regression harnesses also pass,
-including zero healthy inference, provider-outage restart retries, and responsive
-monitoring/shutdown during a slow provider call.
+Latest code validation: 69 Casper library tests plus six Linux CLI suites
+(24 tests) on Linux; notices, fmt and clippy pass.
+
+Webhook validation exposed and fixed a real SQLite corruption path: opening
+the database through a raw descriptor (the old privacy check) released the
+process's POSIX locks on every open, which could tear the WAL during
+concurrent checkpoints. The database file is now created only while absent
+and otherwise inspected by metadata alone; the migration batch runs only for
+older schemas instead of dirtying page 1 on every open. Twenty SIGKILL rounds
+with concurrent writers confirm integrity.
+
+Final-revision disposable-VM validation: all six harnesses pass (operational,
+detection, investigation including fresh probes, application-file, Docker,
+dependencies). Idle measurements at the default interval: 0.03–0.84% CPU,
+8.00–14.15 MiB RSS (Docker: nine containers, 0.03% CPU / 9.59 MiB; 16
+dependency checks: 0.17% CPU / 10.21 MiB).
+
+Two adopted harness tests failed only under amd64 emulation and were fixed:
+the redirect-burst test now uses a wider window, and the Docker sandbox
+reports a missing `docker` program before spawning (qemu-user hides the
+failed exec).
+
+Remaining blockers in this scope:
+
+- Committing remains blocked by Droid-Shield's finding in the Docker validation
+  fixture. Do not retry the commit or alter that blocked fixture without explicit
+  approval.
 
 ## 5. Communication and user-requested execution (milestone 4)
 
-- [ ] Outbound webhooks: versioned events, HMAC, persistent queue, retries
+- [x] Outbound webhooks: versioned events, HMAC-SHA256, persistent queue, retries (unit + Linux CLI + VM: signature verification, stable delivery IDs across retries, queue survives SIGKILL restart mid-outage, dead-letter requeue; idle 8.12 MiB RSS / 0.03% CPU)
 - [ ] Slack Socket Mode: notifications, incident threads, conversations, authorized users
 - [ ] Local MCP server
 - [ ] User-requested general shell sessions with approvals, auditing, and timeouts
 
 ## 6. Delivery and validation (milestone 5)
 
-- [ ] Dedicated unprivileged systemd service and install/uninstall script
+- [x] Dedicated unprivileged systemd service and install/uninstall script (VM: install refusals, protected EnvironmentFile, opt-in journal access, no capabilities, crash restart, live upgrade, data-preserving uninstall/reinstall; installed idle 0.47% CPU / 9.44 MiB RSS)
 - [ ] Linux x86-64 and ARM64 builds with checksums; CI
 - [x] Validate on the Linux VM: systemd, host metrics, journald, restarts, core detection
 - [ ] Run the PRD incident benchmark scenarios

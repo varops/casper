@@ -1,0 +1,43 @@
+[Unit]
+Description=Casper by VarOps resident SRE agent
+Documentation=https://github.com/varops/casper
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=casper
+Group=casper
+EnvironmentFile=/etc/casper/casper.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStartPre=/usr/local/bin/casper --config /etc/casper/config.yaml --state /var/lib/casper config validate
+ExecStart=/usr/local/bin/casper --config /etc/casper/config.yaml --state /var/lib/casper start
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+KillMode=control-group
+UMask=0077
+StateDirectory=casper
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/casper
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

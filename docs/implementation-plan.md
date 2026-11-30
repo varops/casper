@@ -35,7 +35,7 @@ Exit: reproducible Docker tests demonstrate healthy silence, sustained detection
 deduplication, transient filtering, verified recovery, reopening, bounded storage,
 and restart restoration. Report rather than conceal unsupported host checks.
 
-## Milestone 2: operational discovery and evidence (current)
+## Milestone 2: operational discovery and evidence (implemented)
 
 Read-only systemd adapters; Docker inventory and logs only through an explicitly
 configured read-only proxy, never unrestricted socket membership; journald and
@@ -50,9 +50,10 @@ signatures, per-source rolling error frequency, interface/listener discovery,
 opt-in host resolver probes, same-unit symptom association, and compact latest
 operational snapshots. Opt-in application-file tails now persist cursors, drain
 rename rotations, detect truncation, expose bounded redacted evidence, and raise
-coverage-aware per-file error-rate incidents. Broader causal correlation,
-containers, automatic application-log discovery, and external dependencies are
-still pending. See
+coverage-aware per-file error-rate incidents. Docker monitoring uses a read-only
+proxy. Automatic application-log discovery/timestamps, configured dependency
+checks, passive endpoint inference, and evidence-backed cross-source correlation
+are implemented. See
 [operational collectors](operational-collectors.md) for coverage and limits.
 
 ## Milestone 3: bounded investigation (implemented)
@@ -64,8 +65,9 @@ Queue/retry on provider outage while monitoring continues. No background titles,
 learning reviews, or other healthy inference. Mock API contract tests precede live
 provider testing with user-configured credentials.
 
-Implemented as described in [AI investigation](ai-investigation.md). Live provider
-compatibility and fresh probes during investigation remain open.
+Implemented as described in [AI investigation](ai-investigation.md). OpenRouter
+and Anthropic have passed live provider tests. Fresh read-only probes use
+the same configured bounded collectors without changing monitoring state.
 
 ## Milestone 4: communication and interactive execution
 
@@ -93,7 +95,7 @@ healthy test before claiming its acceptance gate.
 ## Remaining decisions and risks
 
 - Retain the inherited MIT notice (LICENSE-MIT) in every distribution.
-- Live provider compatibility needs real endpoint testing.
+- Live provider tests cover the two configured models, not every endpoint/model.
 - Docker results are not host/systemd/security-audit results.
 - The harness source is a very early release. Its tests are a useful baseline, not
   an audited safety guarantee. Resource targets must be measured after integration.

@@ -7,8 +7,9 @@ AI investigates significant events. Healthy operation is quiet.
 
 This repository is under active development, not a production-ready release.
 The monitoring foundation includes persisted incidents, systemd service checks,
-bounded journal and opt-in application-file ingestion, network checks, and bounded AI investigation.
-Docker checks, communication, and interactive execution remain in progress.
+bounded journal and opt-in application-file ingestion/discovery, passive dependency
+inference, evidence-backed symptom correlation, and bounded AI investigation with
+fresh read-only probes. Communication and interactive execution remain in progress.
 
 ## Safety model
 
@@ -16,7 +17,7 @@ Docker checks, communication, and interactive execution remain in progress.
 - Explicit user requests may initiate a general-shell agent session. This is a
   separate capability, with authenticated access, approvals, and auditing.
 - Investigations have **no model-accessible shell or mutation tools**.
-- The Docker runtime uses an unprivileged account and has no Docker socket access.
+- The Docker runtime uses an unprivileged account and has no Docker socket access; Docker monitoring is opt-in through a read-only proxy.
 - Recovery requires observed healthy samples; a successful command is not proof.
 
 ## Development
@@ -38,6 +39,19 @@ The native `start` command requires Linux; other CLI and unit checks run on macO
 See [operational collectors](docs/operational-collectors.md) for journal access,
 collection limits, redaction caveats, and the disposable-VM validation harness.
 
+## Webhooks
+
+Configure an optional `webhook` section to receive signed, versioned JSON
+events for incident transitions and finished investigations. Deliveries
+persist in SQLite, retry with backoff, and never block monitoring.
+See [webhooks](docs/webhooks.md) for the event schema, HMAC verification,
+and queue operations.
+
+```sh
+casper webhooks
+casper webhooks --retry-failed
+```
+
 ## Investigation
 
 Configure an optional `ai` section using a tool-capable model and an
@@ -57,6 +71,19 @@ casper retry-investigations
 Use the same `--config` and `--state` as the monitor. New and reopened incidents
 queue automatically when AI is configured. Diagnoses are recommendations,
 not live recovery verification.
+
+## Linux service
+
+The local installer provisions a dedicated unprivileged systemd service.
+It preserves configuration and incident data on upgrade and uninstall:
+
+```sh
+sudo sh scripts/install.sh /absolute/path/to/linux/casper
+```
+
+Review configuration before starting. Journal access and immediate startup are
+explicit flags. See [Linux installation](docs/linux-installation.md) for
+protected provider credentials, CLI access, upgrades, and VM validation.
 
 ## Requirements and provenance
 

@@ -9,6 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Emulated hosts (qemu-user) can interrupt a blocking read with EINTR.
+fn read_retrying(stream: &mut impl Read, chunk: &mut [u8]) -> usize {
+    loop {
+        match stream.read(chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result.unwrap(),
+        }
+    }
+}
+
 fn run(path: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_casper"))
         .arg("--config")
@@ -97,7 +107,7 @@ fn server(
             let mut bytes = Vec::new();
             let mut chunk = [0; 4096];
             let (header, end, length) = loop {
-                let n = stream.read(&mut chunk).unwrap();
+                let n = read_retrying(&mut stream, &mut chunk);
                 assert_ne!(n, 0);
                 bytes.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -114,7 +124,7 @@ fn server(
                 }
             };
             while bytes.len() < end + length {
-                let n = stream.read(&mut chunk).unwrap();
+                let n = read_retrying(&mut stream, &mut chunk);
                 assert_ne!(n, 0);
                 bytes.extend_from_slice(&chunk[..n]);
             }
@@ -168,9 +178,14 @@ fn real_cli_openai_and_anthropic_streaming_tool_roundtrip() {
         assert!(requests[0].0.contains("fixture-key"));
         assert_eq!(requests[0].1["model"], "fixture-model");
         assert!(requests[0].1["stream"].as_bool().unwrap());
-        assert_eq!(requests[0].1["max_tokens"], 2048);
+        assert_eq!(requests[0].1["max_tokens"], 8192);
         let tools = requests[0].1["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 15);
+        assert!(
+            tools
+                .iter()
+                .any(|v| v.to_string().contains("probe_dependencies"))
+        );
         assert!(
             !tools
                 .to_vec()
@@ -194,6 +209,59 @@ fn real_cli_openai_and_anthropic_streaming_tool_roundtrip() {
                 .success()
         );
     }
+}
+
+#[test]
+fn live_probe_reads_current_dependency_state_during_an_investigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (open_addr, closed_addr) = (open.local_addr().unwrap(), closed.local_addr().unwrap());
+    drop(closed);
+    let call = json!({"tool_calls":[{"index":0,"id":"read1","type":"function",
+        "function":{"name":"probe_dependencies","arguments":"{}"}}]});
+    let tool_reply = format!(
+        "{}data: [DONE]\n\n",
+        events(vec![
+            json!({"choices":[{"index":0,"delta":call,"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":100}})
+        ])
+    );
+    let (base, handle) = server(
+        vec![(200, tool_reply), (200, reply("openai-compatible", false))],
+        Duration::ZERO,
+    );
+    std::fs::write(dir.path().join("config.yaml"), format!(
+        "monitoring:\n  interval: 5s\nservices:\n  enabled: false\njournal:\n  enabled: false\nnetwork:\n  enabled: false\n\
+         dependencies:\n  timeout: 1s\n  checks:\n    - {{name: up, kind: tcp, target: '{open_addr}'}}\n    - {{name: down, kind: tcp, target: '{closed_addr}'}}\n\
+         ai:\n  provider: openai-compatible\n  model: fixture-model\n  api_key: fixture-key\n  base_url: {base}/v1\n"
+    )).unwrap();
+    let output = run(dir.path(), &["ask", "Is the database reachable now?"]);
+    assert!(output.status.success(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "completed", "{value}");
+    let evidence = &value["result"]["evidence"][0];
+    assert_eq!(evidence["tool"], "probe_dependencies");
+    assert!(
+        evidence["result"]["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Live read-only probe")
+    );
+    let checks = evidence["result"]["data"].as_array().unwrap();
+    let ok = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap()["ok"].clone();
+    assert_eq!(ok("up"), json!(true));
+    assert_eq!(ok("down"), json!(false));
+    let requests = handle.join().unwrap();
+    assert!(requests[1].1.to_string().contains("Live read-only probe"));
+    // Nothing was written back as monitoring history: the probe is read-only.
+    assert!(
+        Store::read_only(&dir.path().join("state"))
+            .unwrap()
+            .latest()
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

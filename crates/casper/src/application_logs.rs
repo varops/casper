@@ -104,44 +104,172 @@ fn renamed_file(path: &Path, position: &Position) -> Result<Option<File>> {
     Ok(None)
 }
 
+fn local_micros(time: chrono::NaiveDateTime) -> Option<i64> {
+    use chrono::TimeZone;
+    chrono::Local
+        .from_local_datetime(&time)
+        .earliest()
+        .map(|t| t.timestamp_micros())
+}
+
+fn iso_time(text: &str) -> Option<i64> {
+    let text = text.strip_prefix('[').unwrap_or(text);
+    let token = &text[..text.find([' ', ']']).unwrap_or(text.len())];
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(token) {
+        return Some(time.timestamp_micros());
+    }
+    // Python logging writes a comma before milliseconds.
+    let head: String = text
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .replacen(',', ".", 1);
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f %z",
+    ] {
+        if let Ok((time, _)) = chrono::DateTime::parse_and_remainder(&head, format) {
+            return Some(time.timestamp_micros());
+        }
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok((time, _)) = chrono::NaiveDateTime::parse_and_remainder(&head, format) {
+            return local_micros(time);
+        }
+    }
+    None
+}
+
+fn clf_time(text: &str) -> Option<i64> {
+    // Only the first bracket, and only near the start, so request text
+    // cannot supply the time.
+    let start = text.get(..256).unwrap_or(text).find('[')?;
+    chrono::DateTime::parse_and_remainder(&text[start + 1..], "%d/%b/%Y:%H:%M:%S %z")
+        .ok()
+        .map(|(time, _)| time.timestamp_micros())
+}
+
+fn syslog_time(text: &str, now: i64) -> Option<i64> {
+    use chrono::Datelike;
+    let head = text.get(..15)?;
+    let year = chrono::DateTime::from_timestamp(now, 0)?.year();
+    for year in [year, year - 1] {
+        let (time, _) = chrono::NaiveDateTime::parse_and_remainder(
+            &format!("{year} {head}"),
+            "%Y %b %e %H:%M:%S",
+        )
+        .ok()?;
+        // Syslog omits the year; a time in the future belongs to last year.
+        if let Some(micros) = local_micros(time)
+            && micros <= (now + 86400) * 1_000_000
+        {
+            return Some(micros);
+        }
+    }
+    None
+}
+
+fn unix_time(value: f64) -> Option<i64> {
+    let micros = if value >= 1e12 {
+        value * 1e3
+    } else {
+        value * 1e6
+    };
+    (1e9..1e14).contains(&value).then_some(micros as i64)
+}
+
+fn unix_text(text: &str) -> Option<i64> {
+    let token = &text[..text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len())];
+    let digits = token.split('.').next()?.len();
+    if digits == 10 || digits == 13 {
+        unix_time(token.parse().ok()?)
+    } else {
+        None
+    }
+}
+
+/// Event time in microseconds, or None when `parser` finds none.
+pub fn parse_time(text: &str, parser: &str, now: i64) -> Option<i64> {
+    let text = text.trim_start();
+    let one = |parser: &str| match parser {
+        "rfc3339" => iso_time(text),
+        "clf" => clf_time(text),
+        "syslog" => syslog_time(text, now),
+        "unix" => unix_text(text),
+        _ => None,
+    };
+    match parser {
+        "auto" => ["rfc3339", "clf", "syslog", "unix"]
+            .into_iter()
+            .find_map(one),
+        parser => one(parser),
+    }
+}
+
+fn json_time(value: &serde_json::Value, now: i64) -> Option<i64> {
+    ["timestamp", "@timestamp", "time", "ts", "t"]
+        .iter()
+        .find_map(|field| match &value[*field] {
+            serde_json::Value::String(text) => parse_time(text, "auto", now),
+            serde_json::Value::Number(n) => n.as_f64().and_then(unix_time),
+            _ => None,
+        })
+}
+
 fn entry(
     source: &LogFile,
     pattern: Option<&regex::Regex>,
     bytes: &[u8],
     cursor: String,
     timestamp: i64,
+    oldest: i64,
 ) -> (JournalEntry, bool) {
     let text = std::str::from_utf8(bytes);
+    let mut event = None;
     let (message, priority, invalid) = match text {
         Err(_) => ("[non-UTF-8 log record]".into(), None, true),
         Ok(text) if source.format == "json" => {
             match serde_json::from_str::<serde_json::Value>(text) {
-                Ok(value) if value["message"].is_string() => {
-                    let priority = value["level"].as_str().and_then(|level| {
-                        match level.to_ascii_lowercase().as_str() {
+                Ok(value) if value["message"].is_string() || value["msg"].is_string() => {
+                    if source.timestamp != "none" {
+                        event = json_time(&value, timestamp);
+                    }
+                    let message = value["message"].as_str().or(value["msg"].as_str()).unwrap();
+                    let level = value["level"].as_str().or(value["severity"].as_str());
+                    let priority =
+                        level.and_then(|level| match level.to_ascii_lowercase().as_str() {
                             "fatal" | "critical" => Some(2),
                             "error" => Some(3),
                             "warn" | "warning" => Some(4),
                             "info" => Some(6),
                             "debug" | "trace" => Some(7),
                             _ => None,
-                        }
-                    });
-                    (redact(value["message"].as_str().unwrap()), priority, false)
+                        });
+                    (redact(message), priority, false)
                 }
                 _ => ("[unparseable JSON log record]".into(), None, true),
             }
         }
         Ok(text) => {
+            if source.timestamp != "none" {
+                event = parse_time(text, &source.timestamp, timestamp);
+            }
             let priority = pattern.filter(|r| r.is_match(text)).map(|_| 3);
             (redact(text.trim_end_matches('\r')), priority, false)
         }
     };
+    // Implausible times (skewed clocks, misparsed fields) keep ingestion time.
+    let timestamp_us = event
+        .filter(|t| (oldest.saturating_mul(1_000_000)..=(timestamp + 300) * 1_000_000).contains(t))
+        .unwrap_or(timestamp.saturating_mul(1_000_000));
     let source = format!("file:{}", source.name);
     (
         JournalEntry {
             cursor,
-            timestamp_us: timestamp.saturating_mul(1_000_000),
+            timestamp_us,
             priority,
             unit: None,
             group: error_group(&source, &message),
@@ -156,14 +284,26 @@ fn collect(
     source: &LogFile,
     prior: Option<Position>,
     timestamp: i64,
+    oldest: i64,
     bytes_limit: usize,
     lines_limit: usize,
 ) -> Result<Batch> {
-    let policy = digest(&serde_json::to_vec(&(
-        &source.path,
-        &source.format,
-        &source.error_pattern,
-    ))?);
+    // Sources without a parser keep their original policy digest, so existing
+    // cursors survive the upgrade.
+    let policy = if source.timestamp == "none" {
+        digest(&serde_json::to_vec(&(
+            &source.path,
+            &source.format,
+            &source.error_pattern,
+        ))?)
+    } else {
+        digest(&serde_json::to_vec(&(
+            &source.path,
+            &source.format,
+            &source.error_pattern,
+            &source.timestamp,
+        ))?)
+    };
     let mut current = open(&source.path).ok();
     let pattern = source
         .error_pattern
@@ -253,6 +393,7 @@ fn collect(
             &line[..line.len() - 1],
             cursor,
             timestamp,
+            oldest,
         );
         if invalid {
             warnings.push("record encoding or JSON format unsupported");
@@ -312,6 +453,7 @@ fn collect(
 fn observe_rate(
     tx: &rusqlite::Transaction<'_>,
     name: &str,
+    event_times: bool,
     complete: bool,
     timestamp: i64,
     config: &Config,
@@ -373,7 +515,8 @@ fn observe_rate(
     let evidence = serde_json::json!({"source":key,"errors_in_window":count,
         "threshold":threshold,"window_seconds":window,"observed_at":timestamp,
         "complete_since":since,"coverage_complete":complete,
-        "timestamps":"ingestion time, not parsed event time"});
+        "timestamps":if event_times {"parsed event time where plausible, otherwise ingestion time"}
+            else {"ingestion time, not parsed event time"}});
     if count >= threshold {
         tx.execute("DELETE FROM signals WHERE metric=?1", [&key])?;
         crate::store::journal_incident(
@@ -429,7 +572,10 @@ impl Store {
     ) -> Result<(Vec<String>, Vec<String>)> {
         let mut warnings = Vec::new();
         let mut transitions = Vec::new();
-        let count = logs.sources.len();
+        let count = logs.sources.len().max(1);
+        let window = duration(&config.journal.error_window)?.as_secs() as i64;
+        let oldest = timestamp
+            .saturating_sub(duration(&config.storage.diagnostic_retention)?.as_secs() as i64);
         // Divide the total budget fairly to prevent noisy-source starvation.
         for source in &logs.sources {
             let data: Option<String> = self
@@ -445,6 +591,7 @@ impl Store {
                 source,
                 prior,
                 timestamp,
+                oldest,
                 logs.max_bytes_per_poll / count,
                 logs.max_lines_per_poll / count,
             ) {
@@ -481,22 +628,27 @@ impl Store {
                 tx.execute("INSERT INTO activity(timestamp,event,details) VALUES(?1,'application_log.gap',?2)",
                     params![timestamp,serde_json::json!({"source":source.name,"possible_gap":true}).to_string()])?;
             }
-            let errors = batch
-                .entries
-                .iter()
-                .filter(|e| e.priority.is_some_and(|p| p <= 3))
-                .count() as i64;
-            if batch.counted && errors > 0 {
-                tx.execute(
-                    "INSERT INTO file_error_counts VALUES(?1,?2,?3) ON CONFLICT(name,timestamp)
-                     DO UPDATE SET count=count+excluded.count",
-                    params![source.name, timestamp, errors],
-                )?;
+            // A late-arriving record whose event time is outside the window
+            // is history, not a current burst.
+            let current = timestamp.saturating_sub(window).saturating_mul(1_000_000);
+            if batch.counted {
+                for entry in batch.entries.iter().filter(|e| {
+                    e.priority.is_some_and(|p| p <= 3)
+                        && e.timestamp_us > current
+                        && e.timestamp_us <= timestamp.saturating_mul(1_000_000)
+                }) {
+                    tx.execute(
+                        "INSERT INTO file_error_counts VALUES(?1,?2,1) ON CONFLICT(name,timestamp)
+                         DO UPDATE SET count=count+1",
+                        params![source.name, entry.timestamp_us / 1_000_000],
+                    )?;
+                }
             }
             let before = transitions.len();
             observe_rate(
                 &tx,
                 &source.name,
+                source.timestamp != "none",
                 batch.complete,
                 timestamp,
                 config,
@@ -564,6 +716,114 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn parses_supported_event_times_and_rejects_missing_or_invalid_times() {
+        let now = 1767323100; // 2026-01-02T03:05:00Z
+        let expected = 1_767_323_045_000_000;
+        for text in [
+            "2026-01-02T03:04:05Z ERROR failed",
+            "[2026-01-02T05:04:05+02:00] ERROR failed",
+            "127.0.0.1 - - [02/Jan/2026:03:04:05 +0000] request",
+            "1767323045 ERROR failed",
+            "1767323045000 ERROR failed",
+        ] {
+            assert_eq!(parse_time(text, "auto", now), Some(expected), "{text}");
+            assert_eq!(parse_time(text, "none", now), None);
+        }
+        assert_eq!(
+            parse_time("1767323045.123 error", "unix", now),
+            Some(expected + 123000)
+        );
+        let local = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_milli_opt(3, 4, 5, 123)
+            .unwrap();
+        assert_eq!(
+            parse_time("2026-01-02 03:04:05,123 ERROR failed", "auto", now),
+            local_micros(local)
+        );
+        assert_eq!(
+            parse_time("Jan  2 03:04:05 app: error", "syslog", now),
+            local_micros(local - chrono::Duration::milliseconds(123))
+        );
+        let december = chrono::NaiveDate::from_ymd_opt(2025, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 59)
+            .unwrap();
+        assert_eq!(
+            parse_time("Dec 31 23:59:59 app: error", "syslog", now),
+            local_micros(december)
+        );
+        for text in [
+            "ERROR no time",
+            "2026-99-99T03:04:05Z bad",
+            "123 ERROR",
+            "∞",
+            "",
+        ] {
+            assert_eq!(parse_time(text, "auto", now), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn event_times_survive_retention_and_late_errors_expire_at_event_time() {
+        let (dir, mut config) = fixture();
+        config.journal.error_window = "60s".into();
+        config.journal.errors_per_window = 2;
+        let source = &mut config.application_logs.sources[0];
+        source.format = "json".into();
+        source.error_pattern = None;
+        source.timestamp = "auto".into();
+        let path = source.path.clone();
+        let now = 1767323100;
+        fs::write(&path, "").unwrap();
+        let mut store = Store::open(&dir.path().join("state")).unwrap();
+        poll(&mut store, &config, now - 30);
+        append(
+            &path,
+            concat!(
+                "{\"msg\":\"late error\",\"severity\":\"error\",\"ts\":1767323000}\n",
+                "{\"msg\":\"current a\",\"severity\":\"error\",\"timestamp\":\"2026-01-02T03:04:10Z\"}\n",
+                "{\"message\":\"current b\",\"level\":\"error\",\"time\":1767323050}\n",
+                "{\"msg\":\"future\",\"severity\":\"error\",\"ts\":1767323300}\n"
+            ),
+        );
+        assert_eq!(transitions(&mut store, &config, now).len(), 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT SUM(count) FROM file_error_counts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 2,
+            "late and future records are evidence, not current errors"
+        );
+        transitions(&mut store, &config, now + 30);
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(count),0) FROM file_error_counts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "counts expire from event time, not arrival time");
+        let logs = store.logs(20, false).unwrap();
+        assert!(
+            logs.iter()
+                .any(|e| e.message == "late error" && e.timestamp_us == 1_767_323_000_000_000)
+        );
+        // Implausible times fall back to ingestion time.
+        let (e, _) = entry(
+            &config.application_logs.sources[0],
+            None,
+            br#"{"msg":"invalid clock","ts":9999999999999}"#,
+            "clock".into(),
+            now,
+            now - 3600,
+        );
+        assert_eq!(e.timestamp_us, now * 1_000_000);
+    }
+
     fn fixture() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -572,6 +832,7 @@ mod tests {
             path: dir.path().join("worker.log"),
             format: "text".into(),
             error_pattern: Some(r"^ERROR\b".into()),
+            timestamp: "none".into(),
         });
         (dir, config)
     }

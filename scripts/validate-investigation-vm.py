@@ -44,14 +44,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
             diagnosis = {
                 "summary": "Retained evidence read; current recovery remains unverified.",
                 "facts": [{"statement": "Evidence was read.", "evidence": ["vm-read"]}],
-                "hypotheses": [], "uncertainty": ["No live probe"],
+                "hypotheses": [], "uncertainty": ["A probe alone does not prove recovery"],
                 "recommendations": ["Review the evidence"],
             }
             delta = {"content": json.dumps(diagnosis)}
         else:
             delta = {"tool_calls": [{
                 "index": 0, "id": "vm-read", "type": "function",
-                "function": {"name": "snapshot", "arguments": "{}"},
+                "function": {"name": "probe_host" if mode == "live" else "snapshot", "arguments": "{}"},
             }]}
         payload = "data: " + json.dumps({
             "choices": [{"index": 0, "delta": delta,
@@ -113,7 +113,7 @@ try:
     assert len(requests) == 1, requests
     conn = sqlite3.connect(state / "casper.db")
     assert conn.execute("SELECT count(*) FROM samples").fetchone()[0] == 8
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     incident_id = jobs[0]["incident_id"]
     assert data("incident", incident_id)["status"] == "awaiting_recovery"
     print("PASS automatic incident queue, provider outage, deduplication, monitoring continues", flush=True)
@@ -131,6 +131,16 @@ try:
     assert all(path == "/v1/chat/completions" for path, _ in requests)
     print("PASS daemon restart retries once, structured evidence, deterministic recovery", flush=True)
     conn.close()
+
+    mode = "live"
+    retained = data("status")["sample"]["timestamp"]
+    job = data("ask", "Read current host metrics")
+    assert job["status"] == "completed", job
+    evidence = job["result"]["evidence"][0]
+    assert evidence["tool"] == "probe_host", evidence
+    assert evidence["result"]["data"]["metrics"]["memory"] >= 0, evidence
+    assert data("status")["sample"]["timestamp"] == retained, "probe mutated retained monitoring state"
+    print("PASS fresh read-only host probe during investigation; monitoring state unchanged", flush=True)
 
     mode = "slow"
     slow_state = root / "slow"

@@ -3,6 +3,11 @@ Copyright 2026 VarOps LLC
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The crates casper-core, casper-providers, casper-approval, casper-net, and
-casper-testkit are derived from software Copyright (c) 2026 ArkHost, licensed
-under the MIT License. The full license text is in LICENSE-MIT.
+The crates casper-core, casper-providers, casper-approval, casper-net,
+casper-testkit, casper-state, casper-gateway, casper-cron, and casper-tools,
+and scripts/notices-check.sh, are derived from software Copyright (c) 2026
+ArkHost, licensed under the MIT License. The full license text is in
+LICENSE-MIT.
+
+Third-party components compiled into the casper binary are listed in
+THIRD_PARTY_NOTICES.md.

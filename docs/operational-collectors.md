@@ -73,17 +73,21 @@ unit or `host`, since their transport was not retained.
 
 ## Application log files
 
-Application files are opt-in. No directories are automatically scanned for logs.
-Configure at most 16 named absolute paths:
+Application files are opt-in. Configure at most 16 named absolute paths,
+or enable bounded automatic discovery:
 
 ```yaml
 application_logs:
   max_bytes_per_poll: 131072
   max_lines_per_poll: 500
+  discover: false
+  discovery_roots: [/var/log]
+  max_discovered: 8
   sources:
     - name: worker
       path: /var/log/worker/application.log
       format: json
+      timestamp: auto
     - name: proxy
       path: /var/log/proxy/error.log
       format: text
@@ -93,8 +97,14 @@ application_logs:
 Budgets are totals shared evenly across configured sources, not per-file limits.
 Maximum totals are 1 MiB and 5,000 lines. Each source must receive at least 1 KiB
 and one line. Collection starts at byte zero on first configuration, drains a
-bounded backlog, and then follows append operations. Timestamps are ingestion
-times, **not** parsed event times. Backlogs and unterminated records produce
+bounded backlog, and then follows append operations. Timestamps default to
+ingestion time. Set `timestamp` to `auto`, `rfc3339`, `clf`, `syslog`, or `unix`
+to parse event times. Auto recognizes ISO/RFC3339 (including Python logging's
+comma milliseconds), common-log brackets, syslog, and Unix seconds/milliseconds.
+Times without a zone use the host's local zone. Syslog infers this or the previous
+year. Missing/unparseable times, times outside retention, and clock skew over five
+minutes into the future fall back to ingestion time.
+Backlogs and unterminated records produce
 coverage warnings; they do not establish current application health.
 
 Only regular files are accepted. Leaf symlinks, devices, directories, and FIFOs
@@ -102,9 +112,11 @@ are rejected. Nonblocking opens prevent FIFO substitution from hanging collectio
 The configured parent directory is trusted; this is not a filesystem sandbox.
 Give the daemon read access to the selected files, not arbitrary root access.
 
-JSON Lines require a string `message`. A string `level` recognizes fatal/critical,
+JSON Lines require a string `message` or `msg`. A string `level` or `severity` recognizes fatal/critical,
 error, warn/warning, info, debug/trace. Unrecognized or missing levels remain
-unknown. No other JSON fields are retained. Text files keep severity unknown
+unknown. With timestamps enabled, JSON reads `timestamp`, `@timestamp`, `time`,
+`ts`, or `t` (string or numeric Unix time). No other JSON fields are retained.
+Text files keep severity unknown
 unless their optional bounded regular expression matches, in which case they
 appear in `logs --errors` and `logs --groups`. This is a configured heuristic,
 not an automatic severity parser.
@@ -119,7 +131,7 @@ chunks until the next newline, so one huge record cannot stall all later evidenc
 Schema 5 stores device/inode, byte offset, a generation ID, and a SHA-256 digest
 of the preceding 64 bytes. Positions and redacted entries commit together.
 Restarts do not duplicate already consumed records. Changing a source's path,
-format, or error expression resets its cursor and reports a possible gap.
+format, error expression, or timestamp parser resets its cursor and reports a possible gap.
 Removed sources lose their cursors.
 
 On rename rotation, Casper searches at most 128 entries in the same directory
@@ -142,8 +154,9 @@ establish file error-rate coverage.
 Records marked as errors (a matching `error_pattern`, or JSON level
 fatal/critical/error) count toward a per-source incident `file:<name>`, using
 `journal.error_window` and `journal.errors_per_window`. Counts are kept per
-source and poll, outside the shared evidence table, so evidence eviction cannot
-hide them. Because timestamps are ingestion times, the backlog read before a
+source and event second (ingestion second when no time is parsed), outside the
+shared evidence table, so evidence eviction cannot hide them.
+The backlog read before a
 source first catches up (initial configuration, truncation, or a missing
 rotated inode) is **not** counted as a burst. After catching up, records count
 even when a backlog builds, so a sustained flood is still detected.
@@ -152,8 +165,28 @@ Recovery needs complete coverage for a full window followed by
 `monitoring.recovery_samples` interval-separated healthy polls. Backlogs,
 gaps, rotation switches, unavailable files, policy changes, and polls more than
 two intervals apart restart coverage. Removing a source keeps its open incident
-open. **Automatic application log discovery and event timestamp parsers remain
-future work.**
+open. Late records outside the active window and future-dated records do not
+count as current errors. Counts expire at event time, not arrival time.
+
+### Automatic discovery
+
+Set `application_logs.discover: true`. Casper refreshes at startup and every
+`monitoring.discovery_interval`. It prefers nonempty regular `*.log` files held
+open by visible processes, then files modified within the last day under
+`discovery_roots` (at most eight roots, one folder level below each). A pass
+inspects at most 8,192 process/directory entries. Security logs, audit/private
+folders, journal duplicates, symlink entries, rotated suffixes, and configured
+paths are excluded. Explicit roots/parent folders remain trusted, not sandboxed.
+No extra privileges are granted.
+
+At most `max_discovered` additional sources (default eight, maximum sixteen)
+share the total byte/line budgets with configured sources. Stable `auto-` names
+preserve cursors across restarts and cannot be used by configured sources.
+Discovered JSON uses explicit levels; discovered text uses a bounded error-word
+heuristic. Both use `timestamp: auto`. Discovery changes produce
+`application_log.discovered` activity. Removing or losing a discovered source
+does not resolve its open incident. Inaccessible files may be undiscoverable;
+automatic discovery is not proof of complete application coverage.
 
 ## Kernel events and error frequency
 
@@ -216,8 +249,20 @@ One primary includes `related_incidents`. An active symptom takes precedence
 over a resolved one, then service failure takes precedence over log frequency.
 Status counts active primary incidents. Individual IDs and audit transitions
 remain intact, and `incident <id>` still retrieves the individual record.
-This is conservative association, not a root-cause claim or a permanent merge;
-kernel, DNS, and cross-service correlation remain future work.
+Additional rules associate a recent kernel OOM with an explicitly OOM-failed
+service/container, a failed DNS name with a matching dependency resolution
+failure, and a dependency failure with a service's recent error log naming the
+same exact host and a connection/resolution error. Each edge needs observations
+within 60 seconds; kernel links use event time, not backlog ingestion time.
+Service-log links inspect at most 32 recent error records per unit and retain
+up to four evidence cursors. Missing evidence means no link.
+
+Related records include `correlation` (rule, certainty, possible cause ID,
+evidence cursors). Cross-source causes are **hypotheses**, not confirmed root
+causes. A common time alone, a generic service exit, or an unrelated DNS target
+does not justify grouping. Active records take priority, then kernel, network,
+dependency, and service records. Associations may chain through evidence-backed
+edges. Grouping never mutates status, IDs, audit history, or recovery criteria.
 
 ## Storage
 
@@ -229,6 +274,86 @@ keeps the latest service snapshot, and removes repeated historical service lists
 Freed SQLite pages are reused; migration does not automatically shrink the
 database file. Read-only commands can inspect schema-2 state without migrating it.
 
+## Docker containers
+
+Docker monitoring is off by default. Casper never opens the Docker socket and
+should never join the `docker` group, which is equivalent to root. Instead, set
+`docker.read_only_proxy_url` to a proxy that allows only container `GET` reads,
+for example [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy)
+with `CONTAINERS=1` and `POST=0`, bound to loopback:
+
+```yaml
+docker:
+  read_only_proxy_url: http://127.0.0.1:2375  # HTTPS required off loopback
+  timeout: 5s               # whole poll, at most 10s and below the interval
+  max_containers: 64        # at most 256; more marks coverage unavailable
+  max_bytes_per_poll: 1048576
+  max_log_containers: 4     # failing containers whose logs are read per poll
+```
+
+Each poll lists containers, inspects each one (Docker API v1.44, Engine 25+), and
+reads the last 50 log lines of up to four failing containers. Casper retains only
+ID, name, image, state, health, exit code, OOM flag, restart count, and redacted
+failure logs; it never keeps environment variables, labels, mounts, or commands.
+The URL may not carry credentials, a path, a query, or a fragment, and redirects
+and environment proxies are ignored.
+
+A container is failing when it is `dead` or `restarting`, exited with a non-zero
+code, or running with an `unhealthy` health check. A container that is running
+(healthy or without a health check) or exited with code 0 counts as healthy.
+`created`, `paused`, `removing`, and health `starting` are unknown. Increases in
+Docker's restart count produce `container.restarted` activity and a separate
+sustained-restart incident. Both use the configured sustained and recovery
+sample counts. An unavailable proxy, a failed inspection, or a removed container
+breaks consecutive evidence and never proves recovery. The latest container
+snapshot is kept with the operational snapshot (schema 6), and investigations
+can read it through the `containers` tool.
+## External dependencies
+
+At most 16 configured checks run in parallel each poll, sharing one timeout (default 3s, at most
+5s, and shorter than the monitoring interval):
+
+```yaml
+dependencies:
+  timeout: 3s
+  checks:
+    - {name: db, kind: tcp, target: 'db.internal:5432'}
+    - {name: api, kind: http, target: 'https://api.example.com/health', expect_status: 200}
+    - {name: github, kind: statuspage, target: 'https://www.githubstatus.com/api/v2/status.json'}
+```
+
+- `tcp` connects to `host:port`. A refused connection, a resolution failure, or a
+  timeout is a failure.
+- `http` sends a `GET` and expects `expect_status`, or any 2xx/3xx when unset.
+  Connection errors and timeouts are failures.
+- `statuspage` reads a Statuspage-style `status.indicator` (body at most 64 KiB).
+  `none` is healthy; `minor`, `major`, and `critical` are failures. An unreachable
+  page or an unknown indicator is unknown, not a provider failure.
+
+Targets may not contain credentials, queries, or fragments. Redirects and
+environment proxies are not followed. Results keep only name, kind, target,
+outcome, latency, status code, indicator, and an error class. Each check becomes a
+`dependency:<name>` incident with the usual sustained and recovery sample counts.
+Unknown results, gaps, and removed checks never prove recovery.
+
+### Passive inference
+
+Enable `dependencies.infer: true` with network collection enabled.
+`dependencies.config_paths` selects at most eight readable regular files
+(128 KiB each, no leaf symlinks or special files). Endpoint inference reads TCP
+listeners, established/SYN-sent connections, configured checks, recognized URL
+schemes, and endpoint/server directives in those files. It does not inspect
+process environments. URL credentials, paths, queries, fragments, configuration
+bodies, and secret/password directives are not retained.
+
+The latest network snapshot includes `inferred_dependencies`: endpoint, source,
+and role (`local_listener`, `connection_candidate`, `configured_check`,
+`config_endpoint`). Known accepted connections on listening ports are excluded.
+Connection direction and service ownership remain uncertain; an endpoint is not
+proof of a required dependency or its health. Default inventory cap is 64,
+maximum 128. Truncation and unreadable configured files report coverage warnings.
+Inference is passive: **no inferred target is automatically connected to or
+requested**. Configure an explicit check to monitor a candidate.
 ## Disposable-VM validation
 
 `scripts/validate-operational-vm.py /path/to/linux/casper` requires root on an
@@ -260,5 +385,22 @@ disposable Linux VM.
 The harness also checks that an initial error backlog creates no incident, that
 newly appended errors do, and that recovery is verified.
 
-Docker discovery, automatic application-log discovery,
-dependencies, and broader symptom correlation remain later milestone-2 work.
+`scripts/validate-docker-vm.py /path/to/linux/casper` needs Docker and a
+read-only `docker-socket-proxy` on `127.0.0.1:2375` that rejects `POST`. It runs
+Casper as `nobody` without socket access, and checks unhealthy, non-zero-exit,
+and restart-loop containers, that environment, label, and log secrets are not
+retained, that a proxy outage proves no recovery, that a fixed health check
+recovers while removed containers stay open, and default-interval idle use
+with nine containers.
+
+`scripts/validate-dependencies-vm.py /path/to/linux/casper` runs real TCP, HTTPS,
+and status-page checks as `nobody`, confirms that an unroutable target times out
+within budget, inserts and always removes one iptables REJECT rule to cause a
+real connection failure and verified recovery, and measures default-interval idle
+use with 16 checks.
+
+`scripts/validate-discovery-vm.py /path/to/linux/casper` exercises automatic log
+discovery and timestamps, real TCP connection inference, config redaction,
+cross-source correlation through a real failed service and error journal, and
+fresh-process worst-case/default-interval resource gates. Run only on the
+authorized disposable Linux VM.

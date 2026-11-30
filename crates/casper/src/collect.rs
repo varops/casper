@@ -27,6 +27,8 @@ pub struct Inventory {
     pub services: Option<Vec<crate::operational::Service>>,
     #[serde(default)]
     pub network: Option<crate::network::Snapshot>,
+    #[serde(default)]
+    pub containers: Option<Vec<crate::containers::Container>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +42,10 @@ pub struct Sample {
     pub boot_id: Option<String>,
     #[serde(default)]
     pub network: Option<crate::network::Snapshot>,
+    #[serde(default)]
+    pub containers: Option<Vec<crate::containers::Container>>,
+    #[serde(default)]
+    pub dependencies: Option<Vec<crate::dependencies::Status>>,
 }
 
 pub fn read_bounded(path: &Path) -> Result<String> {
@@ -162,6 +168,7 @@ impl Collector {
             scope: "kernel-visible; filesystem readings refer to /; not cgroup-normalized".into(),
             services: None,
             network: None,
+            containers: None,
         })
     }
 
@@ -223,6 +230,8 @@ impl Collector {
             services: None,
             boot_id: None,
             network: None,
+            containers: None,
+            dependencies: None,
         }
     }
 }

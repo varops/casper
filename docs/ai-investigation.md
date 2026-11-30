@@ -2,8 +2,9 @@
 
 Milestone 3 adds recommendation-only investigations using the adopted
 OpenAI-compatible Chat Completions and Anthropic Messages adapters. There are
-no shell, filesystem, network-probe, write, approval, or delegation tools in
-this flow. Interactive execution remains a separate future capability.
+no model-accessible shell, arbitrary filesystem, mutation, approval, or
+delegation tools in this flow. Bounded read-only probes are available.
+Interactive execution remains a separate future capability.
 
 ## Configuration and privacy
 
@@ -20,11 +21,11 @@ ai:
   base_url: https://api.openai.com/v1
   api_key: ${CASPER_API_KEY}
   budgets:
-    timeout: 60s
+    timeout: 120s
     model_calls: 4
     tool_calls: 8
-    tokens: 32000
-    output_tokens: 2048
+    tokens: 64000
+    output_tokens: 8192
     attempts: 5
 ```
 
@@ -35,7 +36,9 @@ An explicit model is required. Anthropic requires a key; OpenAI-compatible
 local servers can omit it. HTTPS is required except HTTP on loopback.
 URL credentials, query strings, and fragments are rejected. No model catalogue,
 provider fallback, OAuth, or other external calls happen during configuration.
-Compatibility with real endpoints still needs user-configured live testing.
+Both adapters are validated live: OpenRouter (`https://openrouter.ai/api/v1`)
+as an OpenAI-compatible endpoint with `google/gemini-4-neon`, and Anthropic with
+`claude-haiku-5-5`.
 
 Credentials are not stored in investigation rows or printed in failures.
 Provider error bodies, which may echo input, are replaced with safe summaries.
@@ -69,29 +72,51 @@ an AI diagnosis cannot close or change an incident.
 
 ## Evidence and diagnoses
 
-Eight typed tools read only retained SQLite data:
+Ten typed tools read retained SQLite data:
 
 | Tool | Evidence |
 | --- | --- |
 | `snapshot` | Latest metrics, timestamp, coverage warnings |
 | `inventory` | Last host discovery, bounded process names/PIDs |
-| `incident` | Retained incident and its lifecycle/evidence, exact `id` required |
+| `incident` | Retained incident, lifecycle/evidence and association group, exact `id` required |
 | `metrics` | Historical compact samples, newest first |
 | `history` | Significant operational transitions |
 | `logs` | Retained redacted journal entries |
 | `services` | Latest services, optional exact `unit` filter |
 | `network` | Latest retained network snapshot |
+| `containers` | Latest Docker proxy snapshot, optional exact `id` filter |
+| `dependencies` | Configured checks and passive inferred endpoints |
+
+Five additional tools read current state: `probe_host`, `probe_services`,
+`probe_network`, `probe_containers`, and `probe_dependencies`. These use the
+same bounded collectors and configuration as monitoring, not model-supplied
+commands or destinations. Disabled collectors report unavailable coverage.
+Host CPU sampling takes about one second. Network probes include only
+operator-configured DNS names; dependency probes check only configured targets.
+Passive inferred endpoints are never automatically probed. Probes carry a
+fresh observation time and do not write samples or change incident status.
 
 Arguments deny unknown fields. `limit` defaults to 16 and is capped at 32.
+Service reads list failed units first, then units of unknown state, and report
+`total` and `failed` counts, so a limited read never hides a failure.
+When a reply requests more tools than the remaining tool-call budget, Casper
+runs those that fit and answers the rest with a "not run" result; the model
+then has to answer from the evidence it already read.
 IDs/unit names are capped at 256 bytes. Each tool result is capped at 16 KiB;
 larger evidence returns an explicit truncation envelope with no data, not
 silently cut JSON. Request a narrower read or smaller limit. Evidence can be
-stale or missing. This milestone does not execute fresh probes during inference.
+stale or missing. Live reads also remain subject to coverage limits and
+investigation deadlines; a successful probe does not establish recovery.
 
 The compiled-in Casper by VarOps persona requests structured JSON separating
 facts, hypotheses (low/medium/high confidence), uncertainty, and recommendations.
 Facts require references to successful evidence reads; hypotheses cannot cite
-nonexistent reads. The result retains the exact redacted evidence envelopes,
+nonexistent reads. Each successful read carries a short `evidence_id`
+(`ev-1`, `ev-2`, …) to cite; provider call IDs are also accepted. Some APIs
+(Gemini through OpenRouter) never show the model its call IDs, and models
+garble long ones. Diagnosis JSON wrapped in a Markdown fence or a sentence is
+extracted, and a single string is accepted where a list is expected; every
+field is still validated, and failures name the invalid field or reference. The result retains the exact redacted evidence envelopes,
 tool names/arguments, and IDs used, plus provider/model, reported usage, and
 budget accounting. Invalid JSON, missing fields, invalid references, and
 truncated replies fail rather than becoming fabricated fallback diagnoses.
@@ -100,13 +125,16 @@ Logs, questions, and model output never authorize mutation.
 
 ## Budgets and scheduling
 
-Budgets apply to each attempt. Defaults are 60 seconds, 4 model requests,
-8 tool calls, 32,000 admitted tokens, and 2,048 output tokens per request.
+Budgets apply to each attempt. Defaults are 120 seconds, 4 model requests,
+8 tool calls, 64,000 admitted tokens, and 8,192 output tokens per request.
+Reasoning models count hidden reasoning as output, so lower output caps can
+truncate their final diagnosis.
 Configuration ceilings are 300 seconds, 8 model requests, 32 tool calls,
 128,000 admitted tokens, 8,192 output tokens, and 10 attempts.
 
-Before each model request, admission conservatively reserves one token per
-serialized input byte plus the entire requested output cap. The larger of this
+Before each model request, admission reserves one token per three serialized
+input bytes (common tokenizers average 3.5–4 bytes per token for JSON and
+English) plus the entire requested output cap. The larger of this
 reservation and reported total usage is charged. This works even when a
 compatible server omits usage, but it is not model-specific tokenization or a
 billing guarantee for a server that ignores caps. Reported overages stop the run.
@@ -150,8 +178,30 @@ python3 scripts/validate-investigation-vm.py /path/to/linux/casper
 ```
 
 It uses only a loopback mock, creates isolated temporary state, verifies automatic
-incident/outage/restart behavior, and measures fresh-process idle resources
+incident/outage/restart behavior and fresh read-only host probes without changing
+retained monitoring state, and measures fresh-process idle resources
 with AI disabled and configured. Resource checks retain default 30-second polling
 with real host, systemd, and network discovery; journal collection is disabled
 to avoid unrelated host errors during the healthy scenario.
+Live validation on the disposable VM used default budgets and three scenarios
+per model: `ask` about host health (live and retained evidence), an automatic
+investigation of a deliberate 0% memory-threshold incident, and `ask` about
+failing services with one failed unit late in 176. All six completed.
+
+| Model | Scenario | Reads | Model calls | Tokens (in / out) | Seconds |
+| --- | --- | --- | --- | --- | --- |
+| `claude-haiku-5-5` | Host health | 6 | 2 | 8,787 / 2,182 | 12 |
+| `claude-haiku-5-5` | Incident | 4 | 3 | 12,241 / 1,525 | n/a (daemon) |
+| `claude-haiku-5-5` | Failed unit | 1 | 2 | 7,379 / 1,061 | 6 |
+| `google/gemini-4-neon` | Host health | 8 | 3 | 9,285 / 4,627 | 49 |
+| `google/gemini-4-neon` | Incident | 7 | 4 | 14,495 / 3,735 | n/a (daemon) |
+| `google/gemini-4-neon` | Failed unit | 2 | 3 | 7,518 / 1,211 | 22 |
+
+Both models identified the 0% threshold as the incident cause, left the
+incident open, and named the failed unit. Live runs exposed six defects, all
+fixed: an over-budget batch of tool calls failed the whole attempt; the
+1-token-per-byte estimate and 2,048-token output cap failed reasoning models;
+Gemini could not see call IDs to cite; service reads hid failures past the
+first 16 units by name; Haiku wrote one-item lists as strings; and Haiku merged
+two long call IDs into one reference.
 The full PRD incident accuracy benchmark and 24-hour healthy run remain pending.

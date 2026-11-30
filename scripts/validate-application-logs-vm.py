@@ -111,7 +111,7 @@ if os.geteuid() == 0:
                for warning in json.loads(result.stdout)["sample"]["warnings"])
     log.chmod(0o600)
 with sqlite3.connect(state / "casper.db") as conn:
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     position = conn.execute("SELECT data FROM file_positions").fetchone()[0]
     assert "synthetic" not in position
 

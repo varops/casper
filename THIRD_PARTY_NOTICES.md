@@ -1,0 +1,196 @@
+# Third-party notices
+
+Casper is licensed under the Apache License, Version 2.0 (see `LICENSE` and
+`NOTICE`). This file lists material from other projects that is included in
+this repository or compiled into the `casper` binary, with the notices their
+licenses require.
+
+## Adopted agent harness
+
+The crates `casper-core`, `casper-providers`, `casper-approval`,
+`casper-net`, `casper-testkit`, `casper-state`, `casper-gateway`,
+`casper-cron` and `casper-tools`, and `scripts/notices-check.sh`, are
+derived from an MIT-licensed Rust agent harness, Copyright (c) 2026 ArkHost.
+They keep the MIT License; its full text is in `LICENSE-MIT`.
+
+## Compiled into the binary
+
+- **SQLite** (bundled through `rusqlite` / `libsqlite3-sys`): public domain.
+- **ring**'s C and assembly code (from BoringSSL): ISC and Apache-2.0, as
+  marked in each file of the `ring` crate.
+- **Mozilla's root certificates** (through `webpki-roots`):
+  CDLA-Permissive-2.0.
+- **Unicode data** (through the `icu_*` crates used for URL handling):
+  Unicode-3.0.
+- **libyaml**, translated to Rust as `unsafe-libyaml`: MIT.
+- **The Rust standard library**: MIT OR Apache-2.0.
+
+Linux builds link dynamically against the host's C library (glibc), which is
+not shipped with Casper.
+
+## Every crate in the binary
+
+Every Rust crate compiled into the release `casper` binary (x86_64 and
+aarch64 Linux, glibc), with the license its authors give in the crate's
+metadata; `A OR B` means either may be chosen. Each crate's source, with its
+license text and copyright notice, is published on crates.io
+(`https://crates.io/crates/<name>`). The list is what `cargo tree -e normal
+-p casper` gives for both targets, with Casper's own workspace crates left out;
+crates that run only while compiling (proc-macros) are included.
+
+`scripts/notices-check.sh` checks this table against the code and fails when
+a crate is missing or a license has not been reviewed for the binary.
+`scripts/notices-check.sh --update` rewrites it.
+
+<!-- crates:start -->
+| Crate | License |
+|---|---|
+| `aho-corasick` | Unlicense OR MIT |
+| `anstream` | MIT OR Apache-2.0 |
+| `anstyle` | MIT OR Apache-2.0 |
+| `anstyle-parse` | MIT OR Apache-2.0 |
+| `anstyle-query` | MIT OR Apache-2.0 |
+| `anyhow` | MIT OR Apache-2.0 |
+| `async-trait` | MIT OR Apache-2.0 |
+| `atomic-waker` | Apache-2.0 OR MIT |
+| `base64` | MIT OR Apache-2.0 |
+| `bitflags` | MIT OR Apache-2.0 |
+| `block-buffer` | MIT OR Apache-2.0 |
+| `bytes` | MIT |
+| `cfg-if` | MIT OR Apache-2.0 |
+| `chrono` | MIT OR Apache-2.0 |
+| `clap` | MIT OR Apache-2.0 |
+| `clap_builder` | MIT OR Apache-2.0 |
+| `clap_derive` | MIT OR Apache-2.0 |
+| `clap_lex` | MIT OR Apache-2.0 |
+| `cmov` | Apache-2.0 OR MIT |
+| `colorchoice` | MIT OR Apache-2.0 |
+| `const-oid` | Apache-2.0 OR MIT |
+| `cpufeatures` | MIT OR Apache-2.0 |
+| `crypto-common` | MIT OR Apache-2.0 |
+| `ctrlc` | MIT/Apache-2.0 |
+| `ctutils` | Apache-2.0 OR MIT |
+| `digest` | MIT OR Apache-2.0 |
+| `displaydoc` | MIT OR Apache-2.0 |
+| `equivalent` | Apache-2.0 OR MIT |
+| `errno` | MIT OR Apache-2.0 |
+| `fallible-iterator` | MIT/Apache-2.0 |
+| `fallible-streaming-iterator` | MIT/Apache-2.0 |
+| `foldhash` | Zlib |
+| `form_urlencoded` | MIT OR Apache-2.0 |
+| `futures-channel` | MIT OR Apache-2.0 |
+| `futures-core` | MIT OR Apache-2.0 |
+| `futures-io` | MIT OR Apache-2.0 |
+| `futures-macro` | MIT OR Apache-2.0 |
+| `futures-sink` | MIT OR Apache-2.0 |
+| `futures-task` | MIT OR Apache-2.0 |
+| `futures-util` | MIT OR Apache-2.0 |
+| `getrandom` | MIT OR Apache-2.0 |
+| `hashbrown` | MIT OR Apache-2.0 |
+| `hashlink` | MIT OR Apache-2.0 |
+| `heck` | MIT OR Apache-2.0 |
+| `hmac` | MIT OR Apache-2.0 |
+| `http` | MIT OR Apache-2.0 |
+| `http-body` | MIT |
+| `http-body-util` | MIT |
+| `httparse` | MIT OR Apache-2.0 |
+| `hybrid-array` | MIT OR Apache-2.0 |
+| `hyper` | MIT |
+| `hyper-rustls` | Apache-2.0 OR ISC OR MIT |
+| `hyper-util` | MIT |
+| `iana-time-zone` | MIT OR Apache-2.0 |
+| `icu_collections` | Unicode-3.0 |
+| `icu_locale_core` | Unicode-3.0 |
+| `icu_normalizer` | Unicode-3.0 |
+| `icu_normalizer_data` | Unicode-3.0 |
+| `icu_properties` | Unicode-3.0 |
+| `icu_properties_data` | Unicode-3.0 |
+| `icu_provider` | Unicode-3.0 |
+| `idna` | MIT OR Apache-2.0 |
+| `idna_adapter` | Apache-2.0 OR MIT |
+| `indexmap` | Apache-2.0 OR MIT |
+| `ipnet` | MIT OR Apache-2.0 |
+| `is_terminal_polyfill` | MIT OR Apache-2.0 |
+| `itoa` | MIT OR Apache-2.0 |
+| `libc` | MIT OR Apache-2.0 |
+| `libsqlite3-sys` | MIT |
+| `linux-raw-sys` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `litemap` | Unicode-3.0 |
+| `log` | MIT OR Apache-2.0 |
+| `memchr` | Unlicense OR MIT |
+| `mio` | MIT |
+| `nix` | MIT |
+| `num-traits` | MIT OR Apache-2.0 |
+| `once_cell` | MIT OR Apache-2.0 |
+| `openssl-probe` | MIT OR Apache-2.0 |
+| `percent-encoding` | MIT OR Apache-2.0 |
+| `pin-project-lite` | Apache-2.0 OR MIT |
+| `potential_utf` | Unicode-3.0 |
+| `proc-macro2` | MIT OR Apache-2.0 |
+| `quote` | MIT OR Apache-2.0 |
+| `regex` | MIT OR Apache-2.0 |
+| `regex-automata` | MIT OR Apache-2.0 |
+| `regex-syntax` | MIT OR Apache-2.0 |
+| `reqwest` | MIT OR Apache-2.0 |
+| `ring` | Apache-2.0 AND ISC |
+| `rusqlite` | MIT |
+| `rustix` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `rustls` | Apache-2.0 OR ISC OR MIT |
+| `rustls-native-certs` | Apache-2.0 OR ISC OR MIT |
+| `rustls-pki-types` | MIT OR Apache-2.0 |
+| `rustls-webpki` | ISC |
+| `ryu` | Apache-2.0 OR BSL-1.0 |
+| `serde` | MIT OR Apache-2.0 |
+| `serde_core` | MIT OR Apache-2.0 |
+| `serde_derive` | MIT OR Apache-2.0 |
+| `serde_json` | MIT OR Apache-2.0 |
+| `serde_urlencoded` | MIT/Apache-2.0 |
+| `serde_yaml_ng` | MIT |
+| `sha2` | MIT OR Apache-2.0 |
+| `signal-hook-registry` | MIT OR Apache-2.0 |
+| `slab` | MIT |
+| `smallvec` | MIT OR Apache-2.0 |
+| `socket2` | MIT OR Apache-2.0 |
+| `stable_deref_trait` | MIT OR Apache-2.0 |
+| `strsim` | MIT |
+| `subtle` | BSD-3-Clause |
+| `syn` | MIT OR Apache-2.0 |
+| `sync_wrapper` | Apache-2.0 |
+| `synstructure` | MIT |
+| `thiserror` | MIT OR Apache-2.0 |
+| `thiserror-impl` | MIT OR Apache-2.0 |
+| `tinystr` | Unicode-3.0 |
+| `tokio` | MIT |
+| `tokio-macros` | MIT |
+| `tokio-rustls` | MIT OR Apache-2.0 |
+| `tokio-util` | MIT |
+| `tower` | MIT |
+| `tower-http` | MIT |
+| `tower-layer` | MIT |
+| `tower-service` | MIT |
+| `tracing` | MIT |
+| `tracing-attributes` | MIT |
+| `tracing-core` | MIT |
+| `try-lock` | MIT |
+| `typenum` | MIT OR Apache-2.0 |
+| `unicode-ident` | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `unsafe-libyaml` | MIT |
+| `untrusted` | ISC |
+| `url` | MIT OR Apache-2.0 |
+| `utf8_iter` | Apache-2.0 OR MIT |
+| `utf8parse` | Apache-2.0 OR MIT |
+| `utf_types` | Apache-2.0 OR MIT |
+| `uuid` | Apache-2.0 OR MIT |
+| `want` | MIT |
+| `webpki-roots` | CDLA-Permissive-2.0 |
+| `writeable` | Unicode-3.0 |
+| `yoke` | Unicode-3.0 |
+| `yoke-derive` | Unicode-3.0 |
+| `zerofrom` | Unicode-3.0 |
+| `zerofrom-derive` | Unicode-3.0 |
+| `zeroize` | Apache-2.0 OR MIT |
+| `zerotrie` | Unicode-3.0 |
+| `zerovec` | Unicode-3.0 |
+| `zerovec-derive` | Unicode-3.0 |
+| `zmij` | MIT |
+<!-- crates:end -->

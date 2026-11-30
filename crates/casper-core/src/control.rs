@@ -467,7 +467,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_burst_is_folded_into_one_redirect() {
-        let control = TurnControl::new().with_burst_window(Duration::from_millis(80));
+        // A wide window so a slow scheduler (e.g. an emulated CI host) still
+        // delivers the second message inside it.
+        let control = TurnControl::new().with_burst_window(Duration::from_millis(400));
         let _running = control.begin();
         control.redirect("first");
         let later = control.clone();
@@ -478,7 +480,7 @@ mod tests {
         let started = Instant::now();
         let text = control.settled_redirect().await;
         assert_eq!(text.as_deref(), Some("first\n\nsecond"));
-        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(400));
         assert!(!control.interrupt_pending());
     }
 
