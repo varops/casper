@@ -8,7 +8,7 @@
 
 use crate::collect::Sample;
 use crate::config::{Config, duration};
-use crate::investigation::Investigation;
+use crate::investigation::{Diagnosis, Investigation};
 use crate::shell::ShellRequest;
 use crate::store::{Activity, Incident, Store};
 use anyhow::{Context as _, Result, bail};
@@ -116,12 +116,23 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<(String, Option<String>, String, i64)>>>()?;
         for (id, incident_id, status, updated_at) in jobs {
+            let job = self.investigations(Some(&id), 1)?.into_iter().next();
+            // Only the redacted diagnosis goes to Slack, not retained tool
+            // evidence, raw logs, provider usage, or the original question.
+            let diagnosis = job
+                .as_ref()
+                .and_then(|job| job.result.as_ref())
+                .and_then(|result| result.get("diagnosis"));
+            let error = job.as_ref().and_then(|job| job.error.as_deref());
             events.push(SlackEvent {
                 source: EventSource::Job(id.clone()),
                 event_type: format!("investigation.{status}"),
                 timestamp: updated_at,
                 incident_id,
-                details: json!({"investigation_id": id, "status": status}),
+                details: json!({
+                    "investigation_id": id, "status": status,
+                    "diagnosis": diagnosis, "error": error
+                }),
                 host: host.clone(),
             });
         }
@@ -167,7 +178,7 @@ impl Store {
     }
 }
 
-/// One line of Slack markup for a curated event.
+/// Slack markup for a curated event.
 fn notify_text(event: &SlackEvent) -> String {
     let host = event.host.as_deref().unwrap_or("host");
     let detail = |key: &str| {
@@ -197,18 +208,22 @@ fn notify_text(event: &SlackEvent) -> String {
         "container.restarted" => {
             format!(":whale: [{host}] container restarted: {}", detail("name"))
         }
-        "investigation.completed" => {
-            format!(
+        "investigation.completed" => investigation_text(
+            &format!(
                 ":mag: [{host}] investigation completed: {}",
                 detail("investigation_id")
-            )
-        }
-        "investigation.failed" => {
-            format!(
+            ),
+            &event.details["diagnosis"],
+            None,
+        ),
+        "investigation.failed" => investigation_text(
+            &format!(
                 ":mag: [{host}] investigation failed: {}",
                 detail("investigation_id")
-            )
-        }
+            ),
+            &Value::Null,
+            event.details["error"].as_str(),
+        ),
         "shell.requested" => format!(
             ":hammer_and_wrench: [{host}] shell request `{}` from {}: `{}` — approve with `approve {}`",
             detail("id"),
@@ -303,11 +318,94 @@ impl View for StoreView<'_> {
 }
 
 fn clipped(text: String) -> String {
-    if text.len() > MAX_REPLY {
-        format!("{}… (truncated)", &text[..MAX_REPLY])
+    clip_to(&text, MAX_REPLY)
+}
+
+fn clip_to(text: &str, limit: usize) -> String {
+    const SUFFIX: &str = "… (truncated)";
+    if text.len() > limit {
+        let mut end = limit.saturating_sub(SUFFIX.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{SUFFIX}", &text[..end])
     } else {
-        text
+        text.to_owned()
     }
+}
+
+fn slack_text(text: &str, limit: usize) -> String {
+    clip_to(
+        &text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+        limit,
+    )
+}
+
+/// Separate section budgets keep a long analysis from hiding the remedy.
+/// Model text is escaped so it cannot inject Slack mentions or markup links.
+fn investigation_text(header: &str, diagnosis: &Value, error: Option<&str>) -> String {
+    let header = slack_text(header, 300);
+    let Ok(diagnosis) = serde_json::from_value::<Diagnosis>(diagnosis.clone()) else {
+        return match error {
+            Some(error) => format!(
+                "{header}\n*Analysis unavailable*\n{}\nNo remedy was generated or executed.",
+                slack_text(error, 1000)
+            ),
+            None => format!("{header}\nAnalysis and recommended remedy are unavailable."),
+        };
+    };
+    let facts = diagnosis
+        .facts
+        .iter()
+        .map(|fact| format!("• {} [{}]", fact.statement, fact.evidence.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hypotheses = diagnosis
+        .hypotheses
+        .iter()
+        .map(|hypothesis| {
+            let confidence = match hypothesis.confidence {
+                crate::investigation::Confidence::Low => "low",
+                crate::investigation::Confidence::Medium => "medium",
+                crate::investigation::Confidence::High => "high",
+            };
+            format!("• {} ({confidence} confidence)", hypothesis.statement)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bullets = |items: &[String]| {
+        items
+            .iter()
+            .map(|s| format!("• {s}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut reply = format!(
+        "{header}\n*Analysis*\n{}",
+        slack_text(&diagnosis.summary, 500)
+    );
+    for (label, text, limit) in [
+        ("Observed facts", facts, 500),
+        ("Possible causes", hypotheses, 500),
+        ("Uncertainty", bullets(&diagnosis.uncertainty), 300),
+    ] {
+        if !text.is_empty() {
+            reply.push_str(&format!("\n*{label}*\n{}", slack_text(&text, limit)));
+        }
+    }
+    let remedy = if diagnosis.recommendations.is_empty() {
+        "No specific remedy recommended.".into()
+    } else {
+        bullets(&diagnosis.recommendations)
+    };
+    reply.push_str(&format!(
+        "\n*Recommended remedy (not executed)*\n{}\nRecommendations only. Recovery still requires healthy observations.\nFull results: `casper investigations` (use the ID above).",
+        slack_text(&remedy, 900)
+    ));
+    clipped(reply)
 }
 
 fn fmt_incident(incident: &Incident) -> String {
@@ -368,15 +466,21 @@ pub(crate) fn dispatch(text: &str, user: &str, view: &mut dyn View) -> String {
         }
         "job" => match cleaned.get(1) {
             Some(id) => match view.investigation(id) {
-                Ok(Some(job)) => clipped(format!(
-                    "`{}` {}\n{}",
-                    job.id,
-                    job.status,
-                    job.result
-                        .map(|r| r.to_string())
-                        .or(job.error)
-                        .unwrap_or_else(|| "no result yet".into())
-                )),
+                Ok(Some(job)) => {
+                    let header = format!("{} {}", job.id, job.status);
+                    if matches!(job.status.as_str(), "completed" | "failed") {
+                        investigation_text(
+                            &header,
+                            job.result
+                                .as_ref()
+                                .and_then(|r| r.get("diagnosis"))
+                                .unwrap_or(&Value::Null),
+                            job.error.as_deref(),
+                        )
+                    } else {
+                        format!("{}\nNo result yet.", slack_text(&header, 300))
+                    }
+                }
                 Ok(None) => "job not found".into(),
                 Err(_) => "cannot read investigations right now".into(),
             },
@@ -587,7 +691,10 @@ async fn post_message(
     text: &str,
     thread_ts: Option<&str>,
 ) -> Result<String> {
-    let mut body = json!({"channel": channel, "text": text});
+    let mut body = json!({
+        "channel": channel, "text": text,
+        "unfurl_links": false, "unfurl_media": false, "link_names": false
+    });
     if let Some(ts) = thread_ts {
         body["thread_ts"] = json!(ts);
     }
@@ -675,7 +782,11 @@ async fn converse(
         return Ok(());
     }
     let text = event["text"].as_str().unwrap_or_default();
-    let text = &text[..text.len().min(MAX_MESSAGE)];
+    let mut end = text.len().min(MAX_MESSAGE);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
     let channel = event["channel"].as_str().unwrap_or_default();
     let thread_ts = event["thread_ts"].as_str().or_else(|| event["ts"].as_str());
     let path = config.storage.path.clone();
@@ -841,17 +952,104 @@ mod tests {
         store
             .conn
             .execute(
-                "UPDATE investigations SET status='completed' WHERE id=?1",
-                [&job],
+                "UPDATE investigations SET status='completed',result=?2 WHERE id=?1",
+                params![
+                    &job,
+                    json!({
+                        "diagnosis": diagnosis(),
+                        "evidence": [{"data": "raw-evidence-not-for-slack"}],
+                        "provider": "provider-metadata-not-for-slack"
+                    })
+                    .to_string()
+                ],
             )
             .unwrap();
         let events = store.claim_slack_events().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "investigation.completed");
+        assert_eq!(events[0].details["diagnosis"], diagnosis());
+        assert!(!events[0].details.to_string().contains("not-for-slack"));
+        let text = notify_text(&events[0]);
+        assert!(text.contains("*Analysis*\nMemory exceeded the configured threshold."));
+        assert!(text.contains("*Recommended remedy (not executed)*"));
+        assert!(text.contains("Check the worker's memory use before restarting it."));
+        // Retrying a delivery retains the same analysis and remedy.
+        assert_eq!(notify_text(&store.claim_slack_events().unwrap()[0]), text);
         store
             .mark_slack_delivered(0, std::slice::from_ref(&job))
             .unwrap();
         assert!(store.claim_slack_events().unwrap().is_empty());
+    }
+
+    fn diagnosis() -> Value {
+        json!({
+            "summary": "Memory exceeded the configured threshold.",
+            "facts": [{"statement": "Memory was 95%.", "evidence": ["ev-1"]}],
+            "hypotheses": [{"statement": "The worker may be leaking memory.",
+                "confidence": "medium", "evidence": ["ev-1"]}],
+            "uncertainty": ["A process-level cause has not been confirmed."],
+            "recommendations": ["Check the worker's memory use before restarting it."]
+        })
+    }
+
+    #[test]
+    fn diagnosis_messages_separate_facts_causes_uncertainty_and_remedy() {
+        let text = investigation_text("inv_1 completed", &diagnosis(), None);
+        for expected in [
+            "*Observed facts*\n• Memory was 95%. [ev-1]",
+            "*Possible causes*\n• The worker may be leaking memory. (medium confidence)",
+            "*Uncertainty*\n• A process-level cause has not been confirmed.",
+            "*Recommended remedy (not executed)*",
+            "Check the worker's memory use before restarting it.",
+            "Recovery still requires healthy observations.",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(text.len() <= MAX_REPLY);
+    }
+
+    #[test]
+    fn long_unicode_analysis_cannot_hide_the_remedy_or_panic() {
+        let mut diagnosis = diagnosis();
+        diagnosis["summary"] = json!("🛠".repeat(5000));
+        diagnosis["facts"][0]["statement"] = json!("界".repeat(5000));
+        diagnosis["hypotheses"][0]["statement"] = json!("界".repeat(5000));
+        diagnosis["uncertainty"] = json!(["界".repeat(5000)]);
+        diagnosis["recommendations"] = json!(["Inspect the worker first.", "界".repeat(5000)]);
+        let text = investigation_text(&"界".repeat(1000), &diagnosis, None);
+        assert!(text.len() <= MAX_REPLY);
+        assert!(text.contains("*Recommended remedy (not executed)*"));
+        assert!(text.contains("Inspect the worker first."));
+        assert!(text.contains("(truncated)"));
+        assert!(text.contains("Full results:"));
+        assert!(clipped("界".repeat(2000)).len() <= MAX_REPLY);
+    }
+
+    #[test]
+    fn model_text_cannot_inject_slack_mentions_or_links() {
+        let mut diagnosis = diagnosis();
+        diagnosis["summary"] = json!("Do not trust <@U123> & <!channel>.");
+        diagnosis["recommendations"] = json!(["Inspect <https://example.com|a link> manually."]);
+        let text = investigation_text("host <@U456>", &diagnosis, None);
+        assert!(!text.contains("<@"));
+        assert!(!text.contains("<!channel>"));
+        assert!(!text.contains("<https:"));
+        assert!(text.contains("&lt;@U123&gt; &amp; &lt;!channel&gt;"));
+        assert!(text.contains("&lt;https://example.com|a link&gt;"));
+    }
+
+    #[test]
+    fn unavailable_analysis_never_fabricates_a_remedy() {
+        let text = investigation_text("inv_1 failed", &Value::Null, Some("provider unavailable"));
+        assert!(text.contains("Analysis unavailable"));
+        assert!(text.contains("provider unavailable"));
+        assert!(text.contains("No remedy was generated or executed."));
+        let text = investigation_text("inv_1 completed", &Value::Null, None);
+        assert!(text.contains("Analysis and recommended remedy are unavailable."));
+        let mut diagnosis = diagnosis();
+        diagnosis["recommendations"] = json!([]);
+        let text = investigation_text("inv_1 completed", &diagnosis, None);
+        assert!(text.contains("No specific remedy recommended."));
     }
 
     struct FakeView {

@@ -34,8 +34,14 @@ never in the config file itself.
 - **Notifications.** The same curated transitions the webhook queue selects
   (incidents detected/reopened/resolved, service and container restarts) are
   posted to the channel. A detected incident opens a thread; its resolution
-  and reopenings arrive as replies in that thread. Terminal investigations
-  are announced once. Internal bookkeeping activity never leaves the host.
+  and reopenings arrive as replies in that thread. When AI is configured,
+  completed investigations post the analysis and recommended remedy in the
+  incident's thread, with observed facts, possible causes and confidence,
+  and uncertainty kept separate. Remedies are recommendations, not executed
+  fixes; incident recovery still requires healthy observations. Failed
+  investigations report that analysis is unavailable, without inventing a
+  remedy. Terminal investigations are announced once. Internal bookkeeping
+  activity never leaves the host.
 - **Conversations** (with `app_token`). Authorized users (Slack user IDs in
   `authorized_users`) can mention or message the bot:
 
@@ -62,6 +68,15 @@ never in the config file itself.
 
 ## Delivery guarantees
 
+Diagnosis messages include only the stored, best-effort redacted diagnosis,
+not raw tool evidence, logs, or provider metadata. This sends more diagnostic
+content to your configured Slack channel than a status-only notification;
+review channel access and evidence privacy before enabling AI. Messages are
+bounded to 3,500 bytes, with separate section budgets so a long analysis
+cannot crowd out the remedy. Truncation is marked; use
+`casper investigations <id>` for the full retained result. The `job <id>`
+chat command uses the same readable format.
+
 Events are claimed from the activity log with a durable cursor that advances
 only after a successful post, so a crash or Slack outage replays the batch
 (at-least-once; duplicates are possible, losses are not). A dropped socket
@@ -72,12 +87,16 @@ by Slack outages. `timeout` (default 10s) bounds each API request.
 ## Validation
 
 Unit tests cover event claiming/replay/marking, thread bookkeeping,
-investigation announcements, command dispatch, and bounds. The Linux CLI
+investigation announcements, readable diagnosis formatting, Unicode bounds,
+Slack mention escaping, and command dispatch. The Linux CLI
 test runs the real daemon against a mock Socket Mode peer: notification and
 threading, bearer tokens, envelope acknowledgement, an authorized
 conversation, and silent treatment of unauthorized users; a second run
 without an app-level token checks that notifications-only mode posts with
 the bot token and never opens a socket. Live notifications-only validation
 in a real workspace confirmed that detection opens a thread and resolution
-replies in that thread. Socket Mode conversations are mock-validated;
+replies in that thread. A mock AI provider also drives an automatic investigation
+through the real daemon in both Slack modes, verifying that analysis and remedy
+arrive in the incident thread and are not announced again on later polls.
+Socket Mode conversations are mock-validated;
 they have not been validated against a live workspace.

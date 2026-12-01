@@ -236,6 +236,123 @@ fn posts_with(mock: &Mock, needle: &str) -> Vec<Value> {
         .collect()
 }
 
+fn start_ai_mock() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        for tool in [true, false] {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "AI request did not arrive");
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (_, body) = read_request(&mut stream);
+            let request: Value = serde_json::from_str(&body).unwrap();
+            if !tool {
+                assert!(
+                    request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| { message["role"] == "tool" })
+                );
+            }
+            let delta = if tool {
+                json!({"tool_calls": [{"index": 0, "id": "read1", "type": "function",
+                    "function": {"name": "snapshot", "arguments": "{}"}}]})
+            } else {
+                json!({"content": json!({
+                    "summary": "The memory alert is caused by a zero-percent threshold.",
+                    "facts": [{"statement": "The monitor detected a memory incident.",
+                        "evidence": ["read1"]}],
+                    "hypotheses": [],
+                    "uncertainty": ["No process-level memory leak has been established."],
+                    "recommendations": ["Review the memory threshold; 0% alerts on normal usage."]
+                }).to_string()})
+            };
+            let body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "choices": [{"index": 0, "delta": delta,
+                        "finish_reason": if tool { "tool_calls" } else { "stop" }}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 100}
+                })
+            );
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).unwrap();
+        }
+    });
+    (base, handle)
+}
+
+#[test]
+fn automatic_analysis_and_remedy_are_posted_to_the_incident_thread_in_both_modes() {
+    for socket_mode in [false, true] {
+        let mock = start_mock();
+        let (ai_base, ai) = start_ai_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let socket_config = if socket_mode {
+            format!(
+                "  app_token: {}\n  authorized_users: [U012345678]\n",
+                app_token()
+            )
+        } else {
+            String::new()
+        };
+        fs::write(dir.path().join("config.yaml"), format!(
+            "monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: 0\n    disk: 100\n    inodes: 100\n\
+             services:\n  enabled: false\njournal:\n  enabled: false\nnetwork:\n  enabled: false\n\
+             ai:\n  provider: openai-compatible\n  model: fixture-model\n  base_url: {ai_base}\n\
+             slack:\n  enabled: true\n  bot_token: {}\n  channel: C012345678\n{socket_config}  api_base: http://127.0.0.1:{}\n",
+            bot_token(), mock.http_port
+        )).unwrap();
+        let mut daemon = KillOnDrop(spawn_daemon(dir.path()));
+        wait_for(
+            || !posts_with(&mock, "investigation completed").is_empty(),
+            "automatic investigation analysis and remedy",
+        );
+        let detected = posts_with(&mock, "incident detected");
+        assert_eq!(detected.len(), 1);
+        assert!(detected[0].get("thread_ts").is_none());
+        let results = posts_with(&mock, "investigation completed");
+        assert_eq!(results.len(), 1);
+        let result = &results[0];
+        assert_eq!(result["channel"], "C012345678");
+        assert_eq!(result["thread_ts"], "1700000000.000123");
+        let text = result["text"].as_str().unwrap();
+        assert!(
+            text.contains("*Analysis*\nThe memory alert is caused by a zero-percent threshold.")
+        );
+        assert!(text.contains("*Observed facts*"));
+        assert!(text.contains("No process-level memory leak has been established."));
+        assert!(text.contains("*Recommended remedy (not executed)*"));
+        assert!(text.contains("Review the memory threshold; 0% alerts on normal usage."));
+        assert!(!text.contains("\"diagnosis\""));
+        assert!(!text.contains("model_calls"));
+        assert!(text.len() <= 3500);
+        assert_eq!(result["unfurl_links"], false);
+        assert_eq!(result["link_names"], false);
+        ai.join().unwrap();
+        // Another notification tick must not announce the completed job again.
+        thread::sleep(Duration::from_secs(6));
+        assert_eq!(posts_with(&mock, "investigation completed").len(), 1);
+        daemon.0.kill().unwrap();
+        daemon.0.wait().unwrap();
+    }
+}
+
 #[test]
 fn notifies_threads_acks_and_converses_with_authorized_users_only() {
     let mock = start_mock();
