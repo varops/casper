@@ -16,6 +16,10 @@ pub struct Interface {
     pub name: String,
     pub admin_up: bool,
     pub carrier: Option<bool>,
+    /// A bridge with no attached ports has no carrier by design (for example
+    /// `docker0` with no running containers); it is idle, not failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_bridge: bool,
     pub rx_errors: u64,
     pub tx_errors: u64,
 }
@@ -129,10 +133,13 @@ pub fn collect(proc_root: &Path, sys_root: &Path, config: &Network) -> Result<Sn
                 "0" => Some(false),
                 _ => None,
             });
+        let idle_bridge = base.join("bridge").is_dir()
+            && std::fs::read_dir(base.join("brif")).is_ok_and(|mut ports| ports.next().is_none());
         interfaces.push(Interface {
             name: name.into(),
             admin_up: flags & 1 != 0,
             carrier,
+            idle_bridge,
             rx_errors: counters[2],
             tx_errors: counters[10],
         });
@@ -203,6 +210,12 @@ mod tests {
         let snapshot = collect(&proc, &sys, &config).unwrap();
         assert!(snapshot.interfaces[0].admin_up);
         assert_eq!(snapshot.interfaces[0].carrier, Some(false));
+        assert!(!snapshot.interfaces[0].idle_bridge);
+        std::fs::create_dir_all(sys.join("class/net/eth0/bridge")).unwrap();
+        std::fs::create_dir_all(sys.join("class/net/eth0/brif")).unwrap();
+        assert!(collect(&proc, &sys, &config).unwrap().interfaces[0].idle_bridge);
+        std::fs::create_dir_all(sys.join("class/net/eth0/brif/veth0")).unwrap();
+        assert!(!collect(&proc, &sys, &config).unwrap().interfaces[0].idle_bridge);
         assert_eq!(snapshot.interfaces[0].rx_errors, 3);
         assert_eq!(snapshot.interfaces[0].tx_errors, 11);
         assert!(snapshot.dns.is_empty());

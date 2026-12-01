@@ -1041,7 +1041,9 @@ fn observe_network(
         let evidence = serde_json::json!({"source":"network_interface","interface":interface});
         observations.push(Observation {
             key: format!("network:link:{}", interface.name),
-            failed: if interface.admin_up {
+            failed: if interface.idle_bridge {
+                Some(false)
+            } else if interface.admin_up {
                 interface.carrier.map(|up| !up)
             } else {
                 None
@@ -1558,6 +1560,7 @@ mod tests {
                 name: "eth0".into(),
                 admin_up: true,
                 carrier: Some(false),
+                idle_bridge: false,
                 rx_errors: 0,
                 tx_errors: 0,
             }],
@@ -1602,6 +1605,46 @@ mod tests {
                 .all(|i| i.status == "resolved")
         );
         assert!(s.latest().unwrap().unwrap().network.is_some());
+    }
+
+    #[test]
+    fn idle_bridge_is_healthy_and_resolves_an_open_link_incident() {
+        let (_dir, mut s, c) = setup();
+        let mut sample = sample(30, None);
+        sample.boot_id = Some("boot1".into());
+        let bridge = |idle_bridge| crate::network::Snapshot {
+            inferred_dependencies: Vec::new(),
+            inference_warnings: Vec::new(),
+            interfaces: vec![crate::network::Interface {
+                name: "docker0".into(),
+                admin_up: true,
+                carrier: Some(false),
+                idle_bridge,
+                rx_errors: 0,
+                tx_errors: 0,
+            }],
+            listeners: vec![],
+            dns: Default::default(),
+        };
+        sample.network = Some(bridge(true));
+        for t in [30, 60, 90] {
+            sample.timestamp = t;
+            s.record(&sample, &c).unwrap();
+        }
+        assert!(s.incidents(None).unwrap().is_empty());
+        // A bridge whose ports all lost carrier is a real link failure.
+        sample.network = Some(bridge(false));
+        for t in [120, 150] {
+            sample.timestamp = t;
+            s.record(&sample, &c).unwrap();
+        }
+        assert_eq!(s.incidents(None).unwrap()[0].status, "awaiting_recovery");
+        sample.network = Some(bridge(true));
+        for t in [180, 210] {
+            sample.timestamp = t;
+            s.record(&sample, &c).unwrap();
+        }
+        assert_eq!(s.incidents(None).unwrap()[0].status, "resolved");
     }
 
     #[test]
