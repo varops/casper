@@ -13,7 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Incident {
     pub id: String,
     pub metric: String,
@@ -135,6 +135,36 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        // A first concurrent open can race the one-time migration and hit
+        // SQLITE_BUSY_SNAPSHOT, which busy_timeout deliberately does not
+        // retry; a short bounded retry here covers exactly that window.
+        let mut attempt = 0;
+        loop {
+            match Self::open_once(path) {
+                Ok(store) => return Ok(store),
+                Err(error) => {
+                    let locked = error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                        matches!(
+                            e,
+                            rusqlite::Error::SqliteFailure(failure, _)
+                                if matches!(
+                                    failure.code,
+                                    rusqlite::ErrorCode::DatabaseBusy
+                                        | rusqlite::ErrorCode::DatabaseLocked
+                                )
+                        )
+                    });
+                    attempt += 1;
+                    if !locked || attempt > 20 {
+                        return Err(error);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> Result<Self> {
         secure_directory(path, true)?;
         let db = path.join("casper.db");
         if db.exists() {
@@ -151,15 +181,19 @@ impl Store {
         // journal mode are persisted in the database itself.
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 7 {
+        if version > 9 {
             bail!("database schema is newer than this Casper version");
         }
         // The migration batch runs only when the schema predates this binary;
         // running it on every open would dirty page 1 on each worker cycle.
-        if version < 7 {
-            conn.execute_batch("
-            PRAGMA journal_mode=WAL;
-            BEGIN IMMEDIATE;
+        if version < 9 {
+            // Re-check the version inside the write transaction: a process
+            // that waited on BEGIN IMMEDIATE sees the finished migration and
+            // must not re-run the ALTERs (duplicate columns).
+            conn.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < 9 {
+                conn.execute_batch("
             CREATE TABLE IF NOT EXISTS inventory (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS samples (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS samples_time ON samples(timestamp);
@@ -228,9 +262,26 @@ impl Store {
             CREATE TABLE IF NOT EXISTS webhook_cursor (
               id INTEGER PRIMARY KEY CHECK(id=1), activity_id INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS slack_cursor (
+              id INTEGER PRIMARY KEY CHECK(id=1), activity_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS slack_jobs (
+              id TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS slack_threads (
+              incident_id TEXT PRIMARY KEY, thread_ts TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shell_requests (
+              id TEXT PRIMARY KEY, requested_by TEXT NOT NULL, command TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending',
+              created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+              decided_by TEXT, decided_at INTEGER,
+              started_at INTEGER, finished_at INTEGER,
+              exit_code INTEGER, output TEXT
+            );
         ")?;
-            if version < 3 {
-                conn.execute_batch("
+                if version < 3 {
+                    conn.execute_batch("
                 ALTER TABLE journal_entries ADD COLUMN source TEXT NOT NULL DEFAULT 'host';
                 UPDATE journal_entries SET source=unit WHERE unit IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS journal_source_time ON journal_entries(source,timestamp_us);
@@ -240,20 +291,22 @@ impl Store {
                 UPDATE samples SET data=json_remove(data,'$.services')
                   WHERE json_type(data,'$.services') IS NOT NULL;
             ")?;
-            }
-            let has_containers: bool = conn.query_row(
+                }
+                let has_containers: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operational_snapshot') WHERE name='containers')",
             [], |r| r.get(0))?;
-            if !has_containers {
-                conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN containers TEXT NOT NULL DEFAULT 'null';")?;
-            }
-            let has_dependencies: bool = conn.query_row(
+                if !has_containers {
+                    conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN containers TEXT NOT NULL DEFAULT 'null';")?;
+                }
+                let has_dependencies: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operational_snapshot') WHERE name='dependencies')",
             [], |r| r.get(0))?;
-            if !has_dependencies {
-                conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN dependencies TEXT NOT NULL DEFAULT 'null';")?;
+                if !has_dependencies {
+                    conn.execute_batch("ALTER TABLE operational_snapshot ADD COLUMN dependencies TEXT NOT NULL DEFAULT 'null';")?;
+                }
+                conn.execute_batch("PRAGMA user_version=9;")?;
             }
-            conn.execute_batch("PRAGMA user_version=7; COMMIT;")?;
+            conn.execute_batch("COMMIT;")?;
         }
         Ok(Self { conn })
     }
@@ -1936,18 +1989,18 @@ mod tests {
             s.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            9
         );
-        // Migration also creates the webhook queue on older databases.
+        // Migration also creates the webhook, Slack, and shell queues on older databases.
         assert_eq!(
             s.conn
                 .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name IN ('webhook_outbox','webhook_cursor')",
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('webhook_outbox','webhook_cursor','slack_cursor','slack_jobs','slack_threads','shell_requests')",
                     [],
                     |r| r.get::<_, i64>(0)
                 )
                 .unwrap(),
-            2
+            6
         );
     }
     #[test]
@@ -2022,6 +2075,33 @@ mod tests {
         assert!(s.incidents(None).unwrap().is_empty());
         s.record(&sample(330, Some(95.0)), &c).unwrap();
         assert_eq!(s.incidents(None).unwrap().len(), 1);
+    }
+    #[test]
+    fn concurrent_first_opens_migrate_exactly_once() {
+        // Two processes opening a fresh database at the same time must not
+        // re-run migrations (duplicate columns) or fail with lock errors.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..20 {
+                    Store::open(&path).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            9
+        );
     }
     #[test]
     fn exclusive_monitor_and_private_state() {

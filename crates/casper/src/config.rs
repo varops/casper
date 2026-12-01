@@ -19,7 +19,94 @@ pub struct Config {
     pub docker: Docker,
     pub dependencies: Dependencies,
     pub webhook: Webhook,
+    pub dashboard: Dashboard,
+    pub slack: Slack,
+    pub shell: Shell,
     pub ai: Option<Ai>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shell {
+    /// User-requested, approval-gated shell execution. Off by default.
+    pub enabled: bool,
+    /// Execution timeout per request.
+    pub timeout: String,
+    /// Captured output cap (stdout and stderr combined).
+    pub max_output: usize,
+    /// How long an approval (or a pending request) stays valid.
+    pub approval_expiry: String,
+    /// Concurrently open (pending or approved) requests.
+    pub max_pending: usize,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout: "60s".into(),
+            max_output: 65536,
+            approval_expiry: "30m".into(),
+            max_pending: 16,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Slack {
+    pub enabled: bool,
+    /// App-level token (`xapp-`) for Socket Mode connections.
+    pub app_token: Option<String>,
+    /// Bot token (`xoxb-`) for Web API calls.
+    pub bot_token: Option<String>,
+    /// Channel ID (C...) or name (#ops) receiving incident notifications.
+    pub channel: Option<String>,
+    /// Slack user IDs (U...) allowed to converse with the bot. Commands
+    /// from anyone else are ignored. Empty means nobody is authorized.
+    pub authorized_users: Vec<String>,
+    /// Web API base URL; defaults to Slack. Overridable for development
+    /// and mock validation (HTTPS, or HTTP only on loopback).
+    pub api_base: Option<String>,
+    /// Socket/API request timeout.
+    pub timeout: String,
+    /// First reconnect delay after a dropped socket; doubles to one hour.
+    pub reconnect_interval: String,
+}
+
+impl Default for Slack {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_token: None,
+            bot_token: None,
+            channel: None,
+            authorized_users: Vec::new(),
+            api_base: None,
+            timeout: "10s".into(),
+            reconnect_interval: "5s".into(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dashboard {
+    pub enabled: bool,
+    /// `host:port`; loopback by default. Any other bind address requires a
+    /// bearer token, and remains an explicit operator choice.
+    pub listen: String,
+    pub token: Option<String>,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:7676".into(),
+            token: None,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -664,6 +751,121 @@ impl Config {
         } else if webhook.secret.is_some() {
             bail!("webhook secret requires a webhook URL");
         }
+        let dashboard = &self.dashboard;
+        if dashboard.enabled {
+            let Some((host, port)) = dashboard.listen.rsplit_once(':') else {
+                bail!("dashboard listen must be host:port");
+            };
+            if port.parse::<u16>().is_ok_and(|p| p == 0) || port.parse::<u16>().is_err() {
+                bail!("invalid dashboard port");
+            }
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if let Some(token) = &dashboard.token
+                && !(16..=256).contains(&token.len())
+            {
+                bail!("dashboard token must be 16 to 256 bytes");
+            }
+            if !loopback && dashboard.token.is_none() {
+                bail!("a non-loopback dashboard requires a bearer token");
+            }
+        } else if dashboard.token.is_some() || dashboard.listen != Dashboard::default().listen {
+            bail!("dashboard listen/token require dashboard.enabled");
+        }
+        let shell = &self.shell;
+        if !shell.enabled
+            && (shell.timeout != Shell::default().timeout
+                || shell.max_output != Shell::default().max_output
+                || shell.approval_expiry != Shell::default().approval_expiry
+                || shell.max_pending != Shell::default().max_pending)
+        {
+            bail!("shell settings require shell.enabled");
+        }
+        if shell.enabled
+            && (duration(&shell.timeout)? > Duration::from_secs(300)
+                || !(1024..=1048576).contains(&shell.max_output)
+                || duration(&shell.approval_expiry)? > Duration::from_secs(86400)
+                || !(1..=64).contains(&shell.max_pending))
+        {
+            bail!("invalid shell execution limits (timeout ≤ 300s, output ≤ 1 MiB, expiry ≤ 1d)");
+        }
+        let slack = &self.slack;
+        if !slack.enabled {
+            if slack.app_token.is_some()
+                || slack.bot_token.is_some()
+                || slack.channel.is_some()
+                || !slack.authorized_users.is_empty()
+            {
+                bail!("slack settings require slack.enabled");
+            }
+        } else {
+            let token_shape = |token: &str, prefix: &str| {
+                token.starts_with(prefix)
+                    && token.len() >= prefix.len() + 16
+                    && token.len() <= 256
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            if !slack
+                .app_token
+                .as_ref()
+                .is_some_and(|t| token_shape(t, "xapp-"))
+                || !slack
+                    .bot_token
+                    .as_ref()
+                    .is_some_and(|t| token_shape(t, "xoxb-"))
+            {
+                bail!("slack requires valid xapp- and xoxb- tokens");
+            }
+            let channel = slack.channel.as_ref().context("slack requires a channel")?;
+            let valid_channel = channel.strip_prefix('#').is_some_and(|name| {
+                (1..=80).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+            }) || (channel.starts_with('C')
+                && (9..=12).contains(&channel.len())
+                && channel.bytes().all(|b| b.is_ascii_alphanumeric()));
+            if !valid_channel {
+                bail!("slack channel must be a channel ID (C...) or #name");
+            }
+            if slack.authorized_users.len() > 32
+                || slack.authorized_users.iter().any(|u| {
+                    !u.starts_with('U')
+                        || !(9..=12).contains(&u.len())
+                        || !u.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            {
+                bail!("invalid slack authorized user IDs (U..., at most 32)");
+            }
+            if duration(&slack.timeout)? > Duration::from_secs(30)
+                || duration(&slack.reconnect_interval)? > Duration::from_secs(3600)
+            {
+                bail!("invalid slack timeouts");
+            }
+            if let Some(base) = &slack.api_base {
+                let url =
+                    url::Url::parse(base).map_err(|_| anyhow::anyhow!("invalid Slack API base"))?;
+                let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+                if url.host_str().is_none()
+                    || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || url.path().len() > 64
+                {
+                    bail!("Slack API base requires HTTPS (HTTP only on loopback)");
+                }
+            }
+        }
         if let Some(ai) = &self.ai {
             if !["openai-compatible", "anthropic"].contains(&ai.provider.as_str()) {
                 bail!("unsupported AI provider");
@@ -844,6 +1046,88 @@ mod tests {
         assert!(
             Config::parse("monitoring:\n  interval: 5s\nwebhook:\n  url: https://hooks.example.com\n  secret: 0123456789abcdef").is_err()
         );
+    }
+    #[test]
+    fn dashboard_is_loopback_by_default_and_token_guarded() {
+        assert!(!Config::default().dashboard.enabled);
+        assert!(Config::parse("dashboard:\n  enabled: true").is_ok());
+        assert!(
+            Config::parse(
+                "dashboard:\n  enabled: true\n  listen: '127.0.0.1:9999'\n  token: 0123456789abcdef"
+            )
+            .is_ok()
+        );
+        for text in [
+            "dashboard:\n  enabled: true\n  listen: '0.0.0.0:7676'",
+            "dashboard:\n  enabled: true\n  listen: '10.0.0.5:7676'",
+            "dashboard:\n  enabled: true\n  listen: '127.0.0.1:0'",
+            "dashboard:\n  enabled: true\n  listen: '127.0.0.1'",
+            "dashboard:\n  enabled: true\n  listen: '[::1]:7676'\n  token: short",
+            "dashboard:\n  listen: '127.0.0.1:9999'",
+            "dashboard:\n  token: 0123456789abcdef",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+        assert!(
+            Config::parse(
+                "dashboard:\n  enabled: true\n  listen: '[::1]:7676'\n  token: 0123456789abcdef"
+            )
+            .is_ok()
+        );
+        assert!(
+            Config::parse(
+                "dashboard:\n  enabled: true\n  listen: '0.0.0.0:7676'\n  token: 0123456789abcdef"
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn shell_execution_is_off_by_default_and_bounded() {
+        assert!(!Config::default().shell.enabled);
+        assert!(Config::parse("shell:\n  enabled: true").is_ok());
+        assert!(
+            Config::parse("shell:\n  enabled: true\n  timeout: 300s\n  max_output: 1048576\n  approval_expiry: 24h\n  max_pending: 64").is_ok()
+        );
+        for text in [
+            "shell:\n  timeout: 90s",
+            "shell:\n  enabled: true\n  timeout: 301s",
+            "shell:\n  enabled: true\n  max_output: 1023",
+            "shell:\n  enabled: true\n  approval_expiry: 2d",
+            "shell:\n  enabled: true\n  max_pending: 65",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+    }
+    #[test]
+    fn slack_configuration_is_explicit_and_bounded() {
+        assert!(!Config::default().slack.enabled);
+        // Token-shaped fixtures are assembled at runtime so source scanners
+        // do not mistake them for credentials.
+        let app_token = ["xapp", "1", "abcdefghij0123456789"].join("-");
+        let bot_token = ["xoxb", "abcdefghij0123456789"].join("-");
+        let base = &format!(
+            "slack:\n  enabled: true\n  app_token: {app_token}\n  bot_token: {bot_token}\n  channel: '#ops'"
+        );
+        assert!(Config::parse(base).is_ok());
+        assert!(
+            Config::parse(&format!(
+                "{base}\n  authorized_users: [U0123ABCDEF, U9876ZYXWV]"
+            ))
+            .is_ok()
+        );
+        assert!(Config::parse(&base.replace("'#ops'", "C0123ABCDEF")).is_ok());
+        for text in [
+            &format!("slack:\n  app_token: {app_token}"),
+            "slack:\n  enabled: true",
+            &base.replace(&app_token, "not-an-app-token"),
+            &base.replace("#ops", "#Ops Channel"),
+            &base.replace("#ops", ""),
+            &format!("{base}\n  authorized_users: [not-a-user]"),
+            &format!("{base}\n  timeout: 31s"),
+            &format!("{base}\n  reconnect_interval: 2h"),
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
     }
     #[test]
     fn ai_configuration_is_explicit_and_bounded() {

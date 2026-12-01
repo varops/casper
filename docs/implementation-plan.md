@@ -83,6 +83,13 @@ policy/state, bound output/duration, terminate descendants, audit execution, and
 verify requested recovery. Logs and model-generated text cannot authorize commands.
 Remote mutation waits for the same authenticated approval mechanism.
 
+## Milestone 6: status dashboard (operator-requested)
+
+A minimal read-only status page, not a metrics platform. Loopback-only HTTP
+by default, started alongside monitoring; optional bearer token; serves
+latest vitals, active incidents, and recent significant activity. No mutation,
+no log bodies, no remote listener unless explicitly configured.
+
 ## Milestone 5: Linux delivery and validation
 
 Dedicated unprivileged systemd account; installation, uninstall/data preservation,

@@ -82,12 +82,35 @@ enum Command {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
+    /// Serve a local MCP server over stdio (read-only tools on retained state).
+    Mcp,
     /// List the persistent webhook queue, or requeue dead-lettered events.
     Webhooks {
         #[arg(long, default_value="50", value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
         #[arg(long)]
         retry_failed: bool,
+    },
+    /// Request an approval-gated shell command (requires shell.enabled).
+    /// The approval binds to this exact command line.
+    Run {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// List open shell requests; --all includes decided and expired ones.
+    Approvals {
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value="20", value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
+    /// Approve a pending shell request. It executes exactly once.
+    Approve {
+        id: String,
+    },
+    /// Reject a pending shell request.
+    Reject {
+        id: String,
     },
     /// Process due queued investigations without starting monitoring.
     RetryInvestigations {
@@ -157,6 +180,7 @@ fn main() -> Result<()> {
         config.storage.path = path;
     }
     config.validate()?;
+    let approve_action = matches!(cli.command, Command::Approve { .. });
     match cli.command {
         Command::Start { once, iterations } => {
             if !cfg!(target_os = "linux") {
@@ -166,6 +190,13 @@ fn main() -> Result<()> {
             let mut store = Store::open(&config.storage.path)?;
             let _investigations = casper::investigation::Worker::start(&config);
             let _webhooks = casper::webhook::Worker::start(&config);
+            let _dashboard = config
+                .dashboard
+                .enabled
+                .then(|| casper::dashboard::Worker::start(&config))
+                .flatten();
+            let _slack = casper::slack::Worker::start(&config);
+            let _shell = casper::shell::Worker::start(&config);
             let mut collector = Collector::default();
             store.save_inventory(
                 &collector.discover(config.monitoring.max_processes)?,
@@ -347,7 +378,7 @@ fn main() -> Result<()> {
                     "state_exists":config.storage.path.join("casper.db").is_file(),
                     "unprivileged":!rustix::process::getuid().is_root(),
                     "ai_configured":config.ai.is_some(),
-                    "execution_enabled":false,
+                    "execution_enabled":config.shell.enabled,
                     "public_listener":false
                 }),
                 cli.json,
@@ -365,6 +396,7 @@ fn main() -> Result<()> {
                 cli.json,
             )?;
         }
+        Command::Mcp => casper::mcp::serve(&config.storage.path)?,
         Command::Webhooks {
             limit,
             retry_failed,
@@ -377,6 +409,31 @@ fn main() -> Result<()> {
                 let store = Store::read_only(&config.storage.path)?;
                 output(&store.webhooks(limit as usize)?, cli.json)?;
             }
+        }
+        Command::Run { command } => {
+            if !config.shell.enabled {
+                bail!("shell execution is not enabled in the configuration");
+            }
+            let mut store = Store::open(&config.storage.path)?;
+            let command = command.join(" ");
+            let id = store.create_shell_request("cli", &command, &config)?;
+            output(
+                &serde_json::json!({"id":id,"status":"pending","command":command}),
+                cli.json,
+            )?;
+        }
+        Command::Approvals { all, limit } => {
+            let mut store = Store::open(&config.storage.path)?;
+            output(&store.shell_requests(!all, limit as usize)?, cli.json)?;
+        }
+        Command::Approve { id } | Command::Reject { id } => {
+            let approve = approve_action;
+            let mut store = Store::open(&config.storage.path)?;
+            store.decide_shell_request(&id, approve, "cli")?;
+            output(
+                &serde_json::json!({"id":id,"status":if approve {"approved"} else {"rejected"}}),
+                cli.json,
+            )?;
         }
         Command::RetryInvestigations { limit } => {
             let ai = config.ai.as_ref().context("AI is not configured")?;

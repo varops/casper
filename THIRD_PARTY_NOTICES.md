@@ -70,6 +70,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `crypto-common` | MIT OR Apache-2.0 |
 | `ctrlc` | MIT/Apache-2.0 |
 | `ctutils` | Apache-2.0 OR MIT |
+| `data-encoding` | MIT |
 | `digest` | MIT OR Apache-2.0 |
 | `displaydoc` | MIT OR Apache-2.0 |
 | `equivalent` | Apache-2.0 OR MIT |
@@ -85,6 +86,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `futures-sink` | MIT OR Apache-2.0 |
 | `futures-task` | MIT OR Apache-2.0 |
 | `futures-util` | MIT OR Apache-2.0 |
+| `generic-array` | MIT |
 | `getrandom` | MIT OR Apache-2.0 |
 | `hashbrown` | MIT OR Apache-2.0 |
 | `hashlink` | MIT OR Apache-2.0 |
@@ -126,8 +128,12 @@ a crate is missing or a license has not been reviewed for the binary.
 | `percent-encoding` | MIT OR Apache-2.0 |
 | `pin-project-lite` | Apache-2.0 OR MIT |
 | `potential_utf` | Unicode-3.0 |
+| `ppv-lite86` | MIT OR Apache-2.0 |
 | `proc-macro2` | MIT OR Apache-2.0 |
 | `quote` | MIT OR Apache-2.0 |
+| `rand` | MIT OR Apache-2.0 |
+| `rand_chacha` | MIT OR Apache-2.0 |
+| `rand_core` | MIT OR Apache-2.0 |
 | `regex` | MIT OR Apache-2.0 |
 | `regex-automata` | MIT OR Apache-2.0 |
 | `regex-syntax` | MIT OR Apache-2.0 |
@@ -146,6 +152,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `serde_json` | MIT OR Apache-2.0 |
 | `serde_urlencoded` | MIT/Apache-2.0 |
 | `serde_yaml_ng` | MIT |
+| `sha1` | MIT OR Apache-2.0 |
 | `sha2` | MIT OR Apache-2.0 |
 | `signal-hook-registry` | MIT OR Apache-2.0 |
 | `slab` | MIT |
@@ -163,6 +170,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `tokio` | MIT |
 | `tokio-macros` | MIT |
 | `tokio-rustls` | MIT OR Apache-2.0 |
+| `tokio-tungstenite` | MIT |
 | `tokio-util` | MIT |
 | `tower` | MIT |
 | `tower-http` | MIT |
@@ -172,11 +180,13 @@ a crate is missing or a license has not been reviewed for the binary.
 | `tracing-attributes` | MIT |
 | `tracing-core` | MIT |
 | `try-lock` | MIT |
+| `tungstenite` | MIT OR Apache-2.0 |
 | `typenum` | MIT OR Apache-2.0 |
 | `unicode-ident` | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unsafe-libyaml` | MIT |
 | `untrusted` | ISC |
 | `url` | MIT OR Apache-2.0 |
+| `utf-8` | MIT OR Apache-2.0 |
 | `utf8_iter` | Apache-2.0 OR MIT |
 | `utf8parse` | Apache-2.0 OR MIT |
 | `utf_types` | Apache-2.0 OR MIT |
@@ -186,6 +196,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `writeable` | Unicode-3.0 |
 | `yoke` | Unicode-3.0 |
 | `yoke-derive` | Unicode-3.0 |
+| `zerocopy` | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zerofrom` | Unicode-3.0 |
 | `zerofrom-derive` | Unicode-3.0 |
 | `zeroize` | Apache-2.0 OR MIT |

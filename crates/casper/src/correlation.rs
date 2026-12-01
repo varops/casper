@@ -2,7 +2,7 @@
 use crate::{operational::JournalEntry, store::Incident};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Link {
     pub rule: &'static str,
     pub certainty: &'static str,

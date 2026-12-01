@@ -70,6 +70,12 @@ application_logs:
 #   max_bytes_per_poll: 1048576
 #   max_log_containers: 4
 
+# Optional: minimal read-only status page on loopback (off by default).
+# dashboard:
+#   enabled: true
+#   listen: 127.0.0.1:7676
+#   token: ${CASPER_DASHBOARD_TOKEN}   # required for any non-loopback bind
+
 # Optional: POST versioned incident/investigation events to your endpoint.
 # Persisted in SQLite, at-least-once, HMAC-signed; never blocks monitoring.
 # webhook:
@@ -78,6 +84,29 @@ application_logs:
 #   timeout: 5s
 #   retry_interval: 30s                # doubles to a one-hour ceiling
 #   max_pending: 1024
+
+# Optional: Slack Socket Mode notifications and authorized conversations.
+# Incidents open a thread; updates reply in it. Users outside
+# authorized_users are ignored. Keep tokens in casper.env, not this file.
+# slack:
+#   enabled: true
+#   app_token: ${SLACK_APP_TOKEN}     # xapp-, connections:write
+#   bot_token: ${SLACK_BOT_TOKEN}     # xoxb-, chat:write
+#   channel: C012345678               # channel ID preferred; #name accepted
+#   authorized_users: [U012345678]
+#   timeout: 10s
+#   reconnect_interval: 5s            # doubles to a one-hour ceiling
+
+# Optional: operator-requested shell commands behind explicit, expiring,
+# single-use approvals. Off by default; destructive, authentication,
+# firewall, and security-control commands are always refused. Full audit
+# trail in shell_requests and the activity log. See docs/shell.md.
+# shell:
+#   enabled: true
+#   timeout: 60s
+#   max_output: 65536
+#   approval_expiry: 30m
+#   max_pending: 16
 
 # Optional: sends retained, best-effort redacted diagnostic evidence to this
 # provider for incidents and explicit questions. Use your own model and key.

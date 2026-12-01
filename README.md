@@ -56,6 +56,31 @@ casper webhooks
 casper webhooks --retry-failed
 ```
 
+## Approval-gated shell
+
+`casper run` / `approve` / `reject` (and the same commands in Slack) run
+operator-requested commands once per explicit, expiring approval,
+unprivileged, with timeouts, bounded output, and a full audit trail. See
+[approval-gated shell](docs/shell.md).
+
+## Slack
+
+Casper can post incident notifications to a Slack channel over Socket Mode
+(threaded per incident) and answer bounded questions from authorized users.
+See [Slack](docs/slack.md).
+
+## Local MCP
+
+`casper mcp` serves read-only Model Context Protocol tools over stdio:
+status, inventory, incidents, history, logs, and investigations for MCP
+clients on the same host. See [local MCP](docs/mcp.md).
+
+## Status dashboard
+
+Enable the optional `dashboard` section for a minimal read-only status page
+on loopback: vitals, incidents, and recent activity, plus JSON endpoints.
+See [status dashboard](docs/dashboard.md).
+
 ## Investigation
 
 Configure an optional `ai` section using a tool-capable model and an

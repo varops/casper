@@ -98,14 +98,29 @@ Remaining blockers in this scope:
 ## 5. Communication and user-requested execution (milestone 4)
 
 - [x] Outbound webhooks: versioned events, HMAC-SHA256, persistent queue, retries (unit + Linux CLI + VM: signature verification, stable delivery IDs across retries, queue survives SIGKILL restart mid-outage, dead-letter requeue; idle 8.12 MiB RSS / 0.03% CPU)
-- [ ] Slack Socket Mode: notifications, incident threads, conversations, authorized users
-- [ ] Local MCP server
-- [ ] User-requested general shell sessions with approvals, auditing, and timeouts
+- [x] Slack Socket Mode: notifications, incident threads, conversations, authorized users
+  (unit + Linux CLI against a mock Socket Mode peer: notification/threading,
+  bearer tokens, envelope acks, authorized replies, unauthorized silence;
+  live workspace validation pending real tokens)
+- [x] Local MCP server (stdio JSON-RPC, six read-only tools over retained
+  state; unit + CLI protocol tests on macOS and Linux)
+- [x] User-requested general shell sessions with approvals, auditing, and timeouts
+  (immutable requests, expiring single-use approvals bound to command+identity,
+  MVP exclusion policy, scrubbed env/process-group kill, audit trail; unit +
+  Linux CLI: pending never runs, approval executes once, timeout tree-kill,
+  policy refusal, rejection)
 
-## 6. Delivery and validation (milestone 5)
+## 6. Status dashboard (milestone 6)
+
+- [x] Minimal read-only status page: loopback-only HTTP, vitals, active
+  incidents, recent activity; optional bearer token; no mutation, no assets
+  (unit + Linux CLI + VM: token enforcement, read-only policy, live incident,
+  idle 8.12 MiB RSS / 0.044% CPU)
+
+## 7. Delivery and validation (milestone 5)
 
 - [x] Dedicated unprivileged systemd service and install/uninstall script (VM: install refusals, protected EnvironmentFile, opt-in journal access, no capabilities, crash restart, live upgrade, data-preserving uninstall/reinstall; installed idle 0.47% CPU / 9.44 MiB RSS)
-- [ ] Linux x86-64 and ARM64 builds with checksums; CI
+- [x] Linux x86-64 and ARM64 builds with checksums; CI (stripped release binaries for both architectures with SHA-256 checksums; GitHub Actions workflow runs notices/fmt/clippy/tests and both release builds)
 - [x] Validate on the Linux VM: systemd, host metrics, journald, restarts, core detection
-- [ ] Run the PRD incident benchmark scenarios
-- [ ] 24-hour healthy-silence test
+- [x] Run the PRD incident benchmark scenarios (scripts/benchmark-vm.py on the disposable VM: CPU saturation at 100%, memory growth, disk exhaustion with no inode false positive, inode exhaustion distinguished from capacity, transient spike ignored, 12-error burst correlated into one incident, idle 0.00% CPU / 8.00 MiB RSS; full scenario-to-evidence map in docs/benchmark.md)
+- [ ] 24-hour healthy-silence test (running on the VM since 2026-11-30 20:57 UTC: default thresholds, real services/journal/network, loopback webhook receiver; pass = zero deliveries and zero incidents at 2026-12-01 20:57 UTC. An earlier attempt starting 19:45 UTC was invalidated: it legitimately detected the benchmark's own error burst, so it was relaunched on the idle VM with a 10s journal lookback)
