@@ -53,7 +53,12 @@ fn real_cli_discovers_timestamps_and_preserves_discovered_cursors_across_restart
         .iter()
         .filter(|l| l["message"] == "historical error")
         .collect();
-    assert_eq!(historical.len(), 1, "restart must not duplicate the cursor");
+    assert_eq!(
+        historical.len(),
+        1,
+        "restart must not duplicate the cursor; discovery history: {}",
+        data(&root, &["history"])
+    );
     assert_eq!(historical[0]["timestamp_us"], time.timestamp_micros());
     assert!(
         logs.as_array()
