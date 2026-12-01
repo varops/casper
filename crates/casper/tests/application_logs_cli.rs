@@ -46,7 +46,9 @@ fn real_cli_discovers_timestamps_and_preserves_discovered_cursors_across_restart
         let out = run(&root, &["start", "--once"]);
         assert!(out.status.success(), "{out:?}");
     }
-    let logs = data(&root, &["logs"]);
+    // Discovery also picks up logs other processes on the host hold open,
+    // which can be busier than the default page of 50 entries.
+    let logs = data(&root, &["logs", "--limit", "1000"]);
     let historical: Vec<_> = logs
         .as_array()
         .unwrap()
