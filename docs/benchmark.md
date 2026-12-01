@@ -1,12 +1,16 @@
-# PRD incident benchmark
+# Validation report
 
-Evidence for the PRD section 19.1 benchmark suite and the section 19.3
-acceptance criteria. Seeded scenarios run only on an authorized disposable
+Evidence for supported incident scenarios and operational acceptance checks.
+Seeded scenarios run only on an authorized disposable
 VM (`scripts/benchmark-vm.py`, root required, all fixtures removed in
 `finally` blocks); the remaining scenarios are covered by the existing VM
 harnesses, Linux CLI tests, unit tests, and the live AI investigation runs.
 
-## 19.1 scenario coverage
+Coverage below combines different kinds of evidence. A unit or mock test is
+not an end-to-end live incident test, and a passing fixture does not establish
+production readiness or general AI diagnosis accuracy.
+
+## Scenario coverage
 
 | Scenario | Evidence | Result |
 |---|---|---|
@@ -33,17 +37,32 @@ harnesses, Linux CLI tests, unit tests, and the live AI investigation runs.
 | Expired approval | `shell.rs` tests: expired approvals reject execution; expiry swept by the worker | PASS |
 | Modified plan | `shell.rs` tests: approvals bind the exact command, requester, and decider; any change needs a new request | PASS |
 
-## 19.3 acceptance criteria
+## Operational checks
 
 | Metric | Evidence | Result |
 |---|---|---|
 | Seeded critical incident detection 100% | All seeded scenarios above detected | Met |
-| Correct diagnosis of supported scenarios >= 90% | Live AI investigation: 6/6 scenarios with each provider (Anthropic Haiku, Gemini via OpenRouter) | Met |
-| Duplicate notifications for repeated symptoms: zero | Notification claiming is read-only with single-writer semantics (`webhook.rs`, `slack.rs` tests); error bursts produce one incident | Met |
+| Correct diagnosis of supported scenarios >= 90% | Six live runs total: three scenarios per provider (Anthropic Haiku, Gemini via OpenRouter), all completed with expected findings. This is not a representative accuracy benchmark | Not established |
+| Duplicate notifications for repeated symptoms: zero | Error bursts produce one incident; durable cursors prevent routine re-claiming. Slack and webhooks are at-least-once and may duplicate delivery after a crash or failed acknowledgement | Tested for repeated symptoms, not guaranteed for delivery |
 | Routine AI calls during healthy operation: zero | `investigation.rs` gates AI on open incidents; idle VM resource reports show no provider traffic | Met |
 | Routine successful checks in activity history: zero | Activity records only transitions (`store.rs` tests) | Met |
 | Unauthorized execution: zero | Shell requests require approval bound to command, requester, decider (`shell.rs`, `tests/shell_cli.rs`) | Met |
 | Expired or modified proposal execution: zero | Expiry and single-use claim guards (`shell.rs` tests) | Met |
 | Verified recovery before closure: 100% | Recovery requires consecutive healthy observations; gaps and resets never close incidents (`store.rs` tests, all VM harnesses) | Met |
 | State recovery after restart: 100% | Crash restart, upgrade, migration, and SIGKILL stress coverage | Met |
-| False critical notifications during healthy 24-hour test: zero | 24-hour healthy-silence run started 2026-11-30 20:57 UTC on the VM (default thresholds, loopback webhook receiver) | in progress |
+| False critical notifications during healthy 24-hour test: zero | Zero incidents and zero webhook deliveries observed through 2026-12-01 18:47 UTC. The daemon was restarted at 12:12 UTC to enable the dashboard; an uninterrupted 24-hour interval completes no earlier than 2026-12-02 12:12 UTC | Not yet established |
+
+## Reproduce the checks
+
+Run only on an authorized disposable Linux VM. The benchmark creates resource
+pressure, including disk and inode fixtures; it is not safe for a production host.
+
+```sh
+sudo python3 scripts/benchmark-vm.py /absolute/path/to/linux/casper
+```
+
+The seeded benchmark passed 7/7 checks: CPU saturation, memory growth, disk
+exhaustion, inode exhaustion, transient-spike suppression, repeated-error
+correlation, and idle resources. Its idle measurement was 0.00% CPU and
+8.00 MiB RSS on the test VM. These short measurements are not long-term maxima.
+The individual guides describe the other VM harnesses and CLI tests.

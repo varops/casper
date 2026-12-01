@@ -9,20 +9,79 @@
 Casper is a standalone resident SRE agent for Linux. Monitoring is deterministic;
 AI investigates significant events. Healthy operation is quiet.
 
-This repository is under active development, not a production-ready release.
-The monitoring foundation includes persisted incidents, systemd service checks,
-bounded journal and opt-in application-file ingestion/discovery, passive dependency
-inference, evidence-backed symptom correlation, and bounded AI investigation with
-fresh read-only probes. Communication and interactive execution remain in progress.
+Casper lives on the host, learns what is running, and retains the evidence needed
+to explain what changed. It detects incidents without an AI provider, investigates
+them when you configure one, and stays out of the way when nothing needs attention.
+
+## What Casper does
+
+- **Watches the host.** CPU, memory, disk, inodes, systemd services, network,
+  journal errors, and opt-in application logs, dependencies, and Docker monitoring.
+- **Tracks incidents, not every sample.** Sustained thresholds, correlated
+  symptoms, persisted history, and recovery confirmed by healthy observations.
+- **Investigates with evidence.** Bounded AI diagnoses separate observed facts,
+  hypotheses, uncertainty, and recommendations. Supports OpenAI-compatible
+  endpoints and Anthropic.
+- **Meets you where you work.** Threaded Slack notifications, signed webhooks,
+  a local status dashboard, a read-only MCP server, and a scriptable JSON CLI.
+- **Keeps you in control.** Optional shell execution requires an explicit,
+  expiring, single-use approval for the exact command.
+
+No cloud control plane is required. AI and outbound integrations are opt-in.
+Casper is not a replacement for centralized metrics, tracing, or paging.
+
+## Install on Linux
+
+Linux x86-64 and ARM64 are supported. Build natively from this checkout:
+
+```sh
+cargo build --locked --release -p casper
+sudo sh scripts/install.sh "$PWD/target/release/casper" --journal-access
+```
+
+The installer creates a dedicated unprivileged account and preserves configuration
+and state on upgrades. `--journal-access` explicitly grants read access to the
+system journal; omit it if you do not want that access. Installation does not
+start a new service.
+
+Review `/etc/casper/config.yaml`, then start monitoring:
+
+```sh
+sudo systemctl enable --now casper.service
+sudo systemctl status casper.service
+```
+
+CI also produces architecture-specific binaries and SHA-256 checksums as
+[workflow artifacts](https://github.com/varops/casper/actions/workflows/ci.yml).
+See [Linux installation](docs/linux-installation.md) for credential handling,
+CLI access to installed state, upgrades, and uninstall.
+
+## Quick start from source
+
+On Linux, use isolated local state to try a single monitoring pass:
+
+```sh
+cargo run -p casper -- --config config.example.yaml --state ./state start --once
+cargo run -p casper -- --config config.example.yaml --state ./state status
+cargo run -p casper -- --config config.example.yaml --state ./state incidents --json
+```
+
+Use the same identity, configuration, and state directory for every command.
+Remove `--once` to keep monitoring. Missing collector permissions appear as
+coverage warnings, not healthy results.
 
 ## Safety model
 
 - Unattended monitoring and investigation are read-only and recommendation-only.
-- Explicit user requests may initiate a general-shell agent session. This is a
-  separate capability, with authenticated access, approvals, and auditing.
 - Investigations have **no model-accessible shell or mutation tools**.
-- The Docker runtime uses an unprivileged account and has no Docker socket access; Docker monitoring is opt-in through a read-only proxy.
+- Shell execution is a separate, disabled-by-default capability with explicit
+  approvals, timeouts, bounded output, and an audit trail. Its command deny-list
+  is heuristic, not a security sandbox.
+- The installed service runs unprivileged. Docker monitoring uses an opt-in
+  read-only proxy, never membership in the privileged `docker` group.
 - Recovery requires observed healthy samples; a successful command is not proof.
+- Evidence redaction is best-effort. Review logs and provider data policies
+  before enabling AI or sending events outside the host.
 
 ## Development
 
@@ -38,7 +97,7 @@ docker run --rm --cap-drop=ALL --security-opt=no-new-privileges casper start --o
 
 Native runtime targets are Linux ARM64 and x86-64. Docker tests use the engine's
 architecture. Containers cannot validate host systemd, host disappearance, or
-the host's full resource view. See [the implementation plan](docs/implementation-plan.md).
+the host's full resource view.
 The native `start` command requires Linux; other CLI and unit checks run on macOS.
 See [operational collectors](docs/operational-collectors.md) for journal access,
 collection limits, redaction caveats, and the disposable-VM validation harness.
@@ -102,30 +161,16 @@ Use the same `--config` and `--state` as the monitor. New and reopened incidents
 queue automatically when AI is configured. Diagnoses are recommendations,
 not live recovery verification.
 
-## Linux service
+## Documentation
 
-The local installer provisions a dedicated unprivileged systemd service.
-It preserves configuration and incident data on upgrade and uninstall:
-
-```sh
-sudo sh scripts/install.sh /absolute/path/to/linux/casper
-```
-
-Review configuration before starting. Journal access and immediate startup are
-explicit flags. See [Linux installation](docs/linux-installation.md) for
-protected provider credentials, CLI access, upgrades, and VM validation.
-
-## Requirements and provenance
-
-- [Original uploaded PRD](docs/product-requirements-original.md), preserved verbatim.
-- [Confirmed decisions](docs/decisions.md), which supersede conflicting proposals.
-- [Progress checklist](docs/progress.md).
-
-The `casper-*` harness crates began as an MIT-licensed open-source agent
-harness. They are maintained independently here, not tracked from upstream.
+Start with the [documentation index](docs/README.md) for setup, configuration,
+integration guides, and operational limits. The [validation report](docs/benchmark.md)
+records tested scenarios and the limits of that evidence.
 
 ## License
 
 Casper is licensed under the [Apache License 2.0](LICENSE), copyright VarOps
-LLC. The derived harness crates keep their MIT license; see [NOTICE](NOTICE)
-and [LICENSE-MIT](LICENSE-MIT).
+LLC. The `casper-*` harness crates were derived from the MIT-licensed ArkHost
+harness and are maintained independently here. They keep their MIT license;
+see [NOTICE](NOTICE), [LICENSE-MIT](LICENSE-MIT), and
+[third-party notices](THIRD_PARTY_NOTICES.md).

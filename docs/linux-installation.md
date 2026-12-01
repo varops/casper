@@ -3,7 +3,10 @@
 Casper runs as a dedicated `casper` account, not root. The installer uses a
 locally supplied Linux binary and the accompanying repository/distribution files.
 It does not download or update anything. Linux x86-64 and ARM64 are runtime
-targets; automated release archives and checksums are still pending.
+targets. [CI workflow artifacts](https://github.com/varops/casper/actions/workflows/ci.yml)
+include binaries and SHA-256 checksums for both architectures. These are build
+artifacts, not published release archives; the installer still needs the
+accompanying checkout files.
 
 ## Install
 

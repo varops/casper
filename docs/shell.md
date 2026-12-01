@@ -16,19 +16,18 @@ shell:
 
 - **Immutable requests.** `casper run <command>` (or `run <command>` in
   Slack) records the exact command line with the requesting identity. The
-  record never changes afterwards; a changed plan is a new request
-  (REM-03/REM-08).
+  record never changes afterwards; a changed plan is a new request.
 - **Explicit, expiring approval.** `casper approve <id>` or
   `approve <id>` binds the decision to the stored command and the deciding
   identity. Pending and approved requests expire after `approval_expiry`;
   expiry is re-checked at decision time and again at execution time, so a
-  stale approval can never fire (REM-02).
+  stale approval can never fire.
 - **Single execution.** Claiming an approval moves it to running; it can
   never execute twice. Execution runs as the daemon's own unprivileged
   identity with a scrubbed environment (PATH and LANG only), its own
   process group, the configured timeout (the whole tree is killed), and
   bounded captured output.
-- **MVP exclusions, validated outside any model.** Destructive operations
+- **Policy exclusions, validated outside any model.** Destructive operations
   (`rm`, `mkfs`, `dd`, `shred`), authentication changes (`passwd`,
   `useradd`, `/etc/passwd`, `/etc/shadow`, `authorized_keys`, …), firewall
   or security-control changes (`iptables`, `nft`, `ufw`, `setenforce`),

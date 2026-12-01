@@ -8,3 +8,9 @@
 secrets.env
 .DS_Store
 __pycache__/
+
+# Local product and implementation notes, not shipped documentation.
+/docs/product-requirements-original.md
+/docs/progress.md
+/docs/implementation-plan.md
+/docs/decisions.md

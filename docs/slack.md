@@ -1,4 +1,4 @@
-# Slack (Socket Mode)
+# Slack notifications and conversations
 
 Casper posts curated events to one Slack channel and threads updates per
 incident. That needs only a bot token (`xoxb-`, `chat:write` scope) and a
@@ -77,5 +77,7 @@ test runs the real daemon against a mock Socket Mode peer: notification and
 threading, bearer tokens, envelope acknowledgement, an authorized
 conversation, and silent treatment of unauthorized users; a second run
 without an app-level token checks that notifications-only mode posts with
-the bot token and never opens a socket. Live validation
-against a real workspace additionally needs tokens with the scopes above.
+the bot token and never opens a socket. Live notifications-only validation
+in a real workspace confirmed that detection opens a thread and resolution
+replies in that thread. Socket Mode conversations are mock-validated;
+they have not been validated against a live workspace.

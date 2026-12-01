@@ -1,10 +1,11 @@
 # AI investigation
 
-Milestone 3 adds recommendation-only investigations using the adopted
+Casper provides recommendation-only investigations using the
 OpenAI-compatible Chat Completions and Anthropic Messages adapters. There are
 no model-accessible shell, arbitrary filesystem, mutation, approval, or
 delegation tools in this flow. Bounded read-only probes are available.
-Interactive execution remains a separate future capability.
+Operator-requested [shell execution](shell.md) is a separate approval-gated
+capability, never a tool available to investigations.
 
 ## Configuration and privacy
 
@@ -204,4 +205,6 @@ fixed: an over-budget batch of tool calls failed the whole attempt; the
 Gemini could not see call IDs to cite; service reads hid failures past the
 first 16 units by name; Haiku wrote one-item lists as strings; and Haiku merged
 two long call IDs into one reference.
-The full PRD incident accuracy benchmark and 24-hour healthy run remain pending.
+These six live runs validate the tested cases, not a general diagnosis-accuracy
+rate. See the [validation report](benchmark.md) for scenario coverage and
+healthy-run evidence.
