@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.webp" width="100%" alt="An SRE Agent. Not another monitoring tool.">
+</p>
+
 # Casper
 
 **The friendly ghost in the machine. Install an SRE, not another monitoring tool.**
