@@ -85,15 +85,15 @@ application_logs:
 #   retry_interval: 30s                # doubles to a one-hour ceiling
 #   max_pending: 1024
 
-# Optional: Slack Socket Mode notifications and authorized conversations.
-# Incidents open a thread; updates reply in it. Users outside
+# Optional: Slack notifications, plus conversations when an app-level token
+# is set. Incidents open a thread; updates reply in it. Users outside
 # authorized_users are ignored. Keep tokens in casper.env, not this file.
 # slack:
 #   enabled: true
-#   app_token: ${SLACK_APP_TOKEN}     # xapp-, connections:write
-#   bot_token: ${SLACK_BOT_TOKEN}     # xoxb-, chat:write
+#   bot_token: ${SLACK_BOT_TOKEN}     # xoxb-, chat:write (enough for notifications)
 #   channel: C012345678               # channel ID preferred; #name accepted
-#   authorized_users: [U012345678]
+#   app_token: ${SLACK_APP_TOKEN}     # optional: xapp-, connections:write (Socket Mode)
+#   authorized_users: [U012345678]    # requires app_token
 #   timeout: 10s
 #   reconnect_interval: 5s            # doubles to a one-hour ceiling
 

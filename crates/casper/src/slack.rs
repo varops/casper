@@ -704,9 +704,20 @@ async fn serve(config: &Config, mut stop: tokio::sync::watch::Receiver<bool>) ->
         .api_base
         .clone()
         .unwrap_or_else(|| "https://slack.com/api".into());
+    let Some(app_token) = slack.app_token.as_deref() else {
+        // Notifications only: without an app-level token there is nothing to
+        // listen on, so just flush pending events on the same cadence.
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return Ok(()),
+                _ = ticker.tick() => notify_once(config, &client, &api).await?,
+            }
+        }
+    };
     let response: Value = client
         .post(format!("{api}/apps.connections.open"))
-        .bearer_auth(slack.app_token.as_deref().unwrap_or_default())
+        .bearer_auth(app_token)
         .send()
         .await?
         .json()

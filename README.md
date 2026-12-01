@@ -65,8 +65,9 @@ unprivileged, with timeouts, bounded output, and a full audit trail. See
 
 ## Slack
 
-Casper can post incident notifications to a Slack channel over Socket Mode
-(threaded per incident) and answer bounded questions from authorized users.
+Casper can post incident notifications to a Slack channel (threaded per
+incident) with just a bot token, and, with an app-level token for Socket
+Mode, answer bounded questions from authorized users.
 See [Slack](docs/slack.md).
 
 ## Local MCP

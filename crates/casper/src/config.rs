@@ -813,16 +813,24 @@ impl Config {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             };
+            // The bot token posts notifications; the optional app-level token
+            // adds Socket Mode so authorized users can talk to Casper.
             if !slack
+                .bot_token
+                .as_ref()
+                .is_some_and(|t| token_shape(t, "xoxb-"))
+            {
+                bail!("slack requires a valid xoxb- bot token");
+            }
+            if slack
                 .app_token
                 .as_ref()
-                .is_some_and(|t| token_shape(t, "xapp-"))
-                || !slack
-                    .bot_token
-                    .as_ref()
-                    .is_some_and(|t| token_shape(t, "xoxb-"))
+                .is_some_and(|t| !token_shape(t, "xapp-"))
             {
-                bail!("slack requires valid xapp- and xoxb- tokens");
+                bail!("slack app_token must be a valid xapp- app-level token");
+            }
+            if slack.app_token.is_none() && !slack.authorized_users.is_empty() {
+                bail!("slack authorized_users requires an app_token (Socket Mode)");
             }
             let channel = slack.channel.as_ref().context("slack requires a channel")?;
             let valid_channel = channel.strip_prefix('#').is_some_and(|name| {
@@ -1116,6 +1124,12 @@ mod tests {
             .is_ok()
         );
         assert!(Config::parse(&base.replace("'#ops'", "C0123ABCDEF")).is_ok());
+        let notify_only = base.replace(&format!("  app_token: {app_token}\n"), "");
+        assert!(Config::parse(&notify_only).is_ok());
+        assert!(
+            Config::parse(&format!("{notify_only}\n  authorized_users: [U0123ABCDEF]")).is_err()
+        );
+        assert!(Config::parse(&base.replace(&bot_token, "not-a-bot-token")).is_err());
         for text in [
             &format!("slack:\n  app_token: {app_token}"),
             "slack:\n  enabled: true",

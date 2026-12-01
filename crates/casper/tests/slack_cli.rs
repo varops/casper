@@ -321,3 +321,33 @@ fn notifies_threads_acks_and_converses_with_authorized_users_only() {
     thread::sleep(Duration::from_secs(6));
     assert_eq!(mock.posted.lock().unwrap().len(), before);
 }
+
+#[test]
+fn notifications_only_mode_posts_with_the_bot_token_and_never_opens_a_socket() {
+    let mock = start_mock();
+    let dir = tempfile::tempdir().unwrap();
+    let api_base = format!("http://127.0.0.1:{}", mock.http_port);
+    fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: 0\n    disk: 100\n    inodes: 100\n\
+             services:\n  enabled: false\njournal:\n  enabled: false\n\
+             slack:\n  enabled: true\n  bot_token: {}\n  channel: C012345678\n  api_base: {api_base}\n",
+            bot_token()
+        ),
+    )
+    .unwrap();
+    let _daemon = KillOnDrop(spawn_daemon(dir.path()));
+    wait_for(
+        || !posts_with(&mock, "incident detected").is_empty(),
+        "incident notification",
+    );
+    let auths = mock.auths.lock().unwrap().clone();
+    assert!(!auths.is_empty());
+    assert!(
+        auths
+            .iter()
+            .all(|a| a == &format!("Bearer {}", bot_token()))
+    );
+    assert!(mock.acks.lock().unwrap().is_empty());
+}

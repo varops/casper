@@ -1,18 +1,28 @@
 # Slack (Socket Mode)
 
-Casper can connect to Slack over Socket Mode: it posts curated events to one
-channel, threads updates per incident, and answers bounded questions from
-authorized users. It uses two tokens: an app-level token (`xapp-`, Socket
-Mode connection) and a bot token (`xoxb-`, Web API posts). The app needs the
-`connections:write` app-level scope, the `chat:write` bot scope, Socket Mode
-enabled, and subscriptions to `message.channels` / `app_mention` bot events.
+Casper posts curated events to one Slack channel and threads updates per
+incident. That needs only a bot token (`xoxb-`, `chat:write` scope) and a
+channel the bot has been invited to:
 
 ```yaml
 slack:
   enabled: true
-  app_token: ${SLACK_APP_TOKEN}
   bot_token: ${SLACK_BOT_TOKEN}
   channel: C012345678          # channel ID preferred; #name also accepted
+```
+
+To also talk to Casper from Slack, add an app-level token (`xapp-`,
+`connections:write` scope) and the users allowed to give commands. Casper
+then connects over Socket Mode, which needs no public URL on the host. The
+app needs Socket Mode enabled and subscriptions to the `message.channels` /
+`app_mention` bot events. `authorized_users` requires `app_token`.
+
+```yaml
+slack:
+  enabled: true
+  bot_token: ${SLACK_BOT_TOKEN}
+  channel: C012345678
+  app_token: ${SLACK_APP_TOKEN}
   authorized_users: [U012345678]
 ```
 
@@ -26,7 +36,7 @@ never in the config file itself.
   posted to the channel. A detected incident opens a thread; its resolution
   and reopenings arrive as replies in that thread. Terminal investigations
   are announced once. Internal bookkeeping activity never leaves the host.
-- **Conversations.** Authorized users (Slack user IDs in
+- **Conversations** (with `app_token`). Authorized users (Slack user IDs in
   `authorized_users`) can mention or message the bot:
 
   | Command | Effect |
@@ -65,5 +75,7 @@ Unit tests cover event claiming/replay/marking, thread bookkeeping,
 investigation announcements, command dispatch, and bounds. The Linux CLI
 test runs the real daemon against a mock Socket Mode peer: notification and
 threading, bearer tokens, envelope acknowledgement, an authorized
-conversation, and silent treatment of unauthorized users. Live validation
+conversation, and silent treatment of unauthorized users; a second run
+without an app-level token checks that notifications-only mode posts with
+the bot token and never opens a socket. Live validation
 against a real workspace additionally needs tokens with the scopes above.
