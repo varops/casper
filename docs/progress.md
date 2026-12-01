@@ -98,7 +98,7 @@ Remaining blockers in this scope:
 ## 5. Communication and user-requested execution (milestone 4)
 
 - [x] Outbound webhooks: versioned events, HMAC-SHA256, persistent queue, retries (unit + Linux CLI + VM: signature verification, stable delivery IDs across retries, queue survives SIGKILL restart mid-outage, dead-letter requeue; idle 8.12 MiB RSS / 0.03% CPU)
-- [x] Slack Socket Mode: notifications, incident threads, conversations, authorized users
+- [x] Slack: notifications and incident threads with just a bot token (validated live in the VarOps workspace: detection posted, resolution threaded); Socket Mode conversations for authorized users with an optional app-level token (mock-validated; live pending an xapp- token)
   (unit + Linux CLI against a mock Socket Mode peer: notification/threading,
   bearer tokens, envelope acks, authorized replies, unauthorized silence;
   live workspace validation pending real tokens)
