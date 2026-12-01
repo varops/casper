@@ -45,7 +45,7 @@ trap 'exit 130' INT TERM
 
 : > "$tmp/tree"
 for t in $targets; do
-    if ! cargo tree --locked -e normal -p casper --target "$t" \
+    if ! cargo tree --locked --color never -e normal -p casper --target "$t" \
         --prefix none -f '{p}|{l}' >> "$tmp/tree" 2> "$tmp/err"; then
         cat "$tmp/err" >&2
         echo "notices-check.sh: cargo tree failed for $t" >&2
