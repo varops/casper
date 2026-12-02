@@ -236,6 +236,36 @@ fn posts_with(mock: &Mock, needle: &str) -> Vec<Value> {
         .collect()
 }
 
+fn dashboard_json(port: u16, path: &str) -> Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_casper"))
+        .arg("--config")
+        .arg(dir.join("config.yaml"))
+        .arg("--state")
+        .arg(dir.join("state"))
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 fn start_ai_mock() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -303,6 +333,7 @@ fn automatic_analysis_and_remedy_are_posted_to_the_incident_thread_in_both_modes
         let mock = start_mock();
         let (ai_base, ai) = start_ai_mock();
         let dir = tempfile::tempdir().unwrap();
+        let dashboard_port = free_port();
         let socket_config = if socket_mode {
             format!(
                 "  app_token: {}\n  authorized_users: [U012345678]\n",
@@ -315,6 +346,7 @@ fn automatic_analysis_and_remedy_are_posted_to_the_incident_thread_in_both_modes
             "monitoring:\n  interval: 1s\n  thresholds:\n    cpu: 100\n    memory: 0\n    disk: 100\n    inodes: 100\n\
              services:\n  enabled: false\njournal:\n  enabled: false\nnetwork:\n  enabled: false\n\
              ai:\n  provider: openai-compatible\n  model: fixture-model\n  base_url: {ai_base}\n\
+             dashboard:\n  enabled: true\n  listen: 127.0.0.1:{dashboard_port}\nshell:\n  enabled: true\n\
              slack:\n  enabled: true\n  bot_token: {}\n  channel: C012345678\n{socket_config}  api_base: http://127.0.0.1:{}\n",
             bot_token(), mock.http_port
         )).unwrap();
@@ -344,6 +376,124 @@ fn automatic_analysis_and_remedy_are_posted_to_the_incident_thread_in_both_modes
         assert!(text.len() <= 3500);
         assert_eq!(result["unfurl_links"], false);
         assert_eq!(result["link_names"], false);
+        let incident = dashboard_json(dashboard_port, "/api/incidents")[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let detail_path = format!("/api/incidents/{incident}");
+        let detail = dashboard_json(dashboard_port, &detail_path);
+        let updates = detail["updates"].as_array().unwrap();
+        for event in [
+            "incident.detected",
+            "investigation.queued",
+            "investigation.started",
+            "investigation.completed",
+        ] {
+            assert!(
+                updates.iter().any(|update| update["event"] == event),
+                "{detail}"
+            );
+        }
+        let completed = updates
+            .iter()
+            .find(|update| update["event"] == "investigation.completed")
+            .unwrap();
+        for section in completed["update"]["sections"].as_array().unwrap() {
+            assert!(
+                text.contains(section["text"].as_str().unwrap()),
+                "{section}"
+            );
+        }
+        assert!(detail["incident"]["resolved_at"].is_null());
+        // Socket conversations infer the incident from the existing thread.
+        // Notifications-only installations associate it explicitly in the CLI.
+        let request = if socket_mode {
+            mock.envelopes.send(json!({"envelope_id":"env_linked_command","type":"events_api","payload":{"event":{
+                "type":"app_mention","user":"U012345678","text":"run echo timeline-command-ok",
+                "channel":"C012345678","ts":"1700000009.000100","thread_ts":"1700000000.000123"}}}).to_string()).unwrap();
+            wait_for(
+                || {
+                    !cli(dir.path(), &["approvals", "--all"])
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                },
+                "thread-linked command request",
+            );
+            cli(dir.path(), &["approvals", "--all"])[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        } else {
+            // Put global flags before the trailing shell command.
+            let output = Command::new(env!("CARGO_BIN_EXE_casper"))
+                .arg("--config")
+                .arg(dir.path().join("config.yaml"))
+                .arg("--state")
+                .arg(dir.path().join("state"))
+                .arg("--json")
+                .args([
+                    "run",
+                    "--incident",
+                    &incident,
+                    "echo",
+                    "timeline-command-ok",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            cli(dir.path(), &["approvals", "--all"])[0]["status"],
+            "pending"
+        );
+        cli(dir.path(), &["approve", &request]);
+        wait_for(
+            || !posts_with(&mock, "approved command completed").is_empty(),
+            "linked command completion",
+        );
+        for needle in [
+            "approval requested",
+            "command approved",
+            "executing approved command",
+            "approved command completed",
+        ] {
+            let messages = posts_with(&mock, needle);
+            assert_eq!(messages.len(), 1, "{needle}: {messages:?}");
+            assert_eq!(messages[0]["thread_ts"], "1700000000.000123");
+        }
+        let completed = posts_with(&mock, "approved command completed");
+        assert!(
+            completed[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not a claim")
+        );
+        let detail = dashboard_json(dashboard_port, &detail_path);
+        for event in [
+            "shell.requested",
+            "shell.approved",
+            "shell.started",
+            "shell.completed",
+        ] {
+            assert!(
+                detail["updates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|update| update["event"] == event),
+                "{detail}"
+            );
+        }
+        assert!(detail["incident"]["resolved_at"].is_null());
         ai.join().unwrap();
         // Another notification tick must not announce the completed job again.
         thread::sleep(Duration::from_secs(6));

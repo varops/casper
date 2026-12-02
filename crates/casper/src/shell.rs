@@ -176,6 +176,31 @@ fn read_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShellRequest> {
 const COLUMNS: &str = "id,requested_by,command,status,created_at,expires_at,
  decided_by,decided_at,started_at,finished_at,exit_code,output";
 
+fn audit_shell(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    event: &str,
+    mut details: serde_json::Value,
+) -> Result<()> {
+    let command: String = tx.query_row(
+        "SELECT command FROM shell_requests WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let incident: Option<String> = tx.query_row(
+        "SELECT incident_id FROM activity WHERE event='shell.requested' AND json_extract(details,'$.id')=?1 ORDER BY id LIMIT 1",
+        [id], |r|r.get(0))?;
+    details["id"] = json!(id);
+    details["command"] = json!(casper_core::redact(&crate::operational::redact_text(
+        &command
+    )));
+    tx.execute(
+        "INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,?2,?3,?4)",
+        params![now(), event, incident, details.to_string()],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Create a pending request after policy validation. Open requests are
     /// bounded; the request itself is immutable from here on.
@@ -185,12 +210,32 @@ impl Store {
         command: &str,
         config: &Config,
     ) -> Result<String> {
+        self.create_shell_request_for_incident(requested_by, command, config, None)
+    }
+
+    pub fn create_shell_request_for_incident(
+        &mut self,
+        requested_by: &str,
+        command: &str,
+        config: &Config,
+        incident: Option<&str>,
+    ) -> Result<String> {
         validate_command(command)?;
         if requested_by.is_empty() || requested_by.len() > 64 {
             bail!("invalid requesting identity");
         }
         let expiry = duration(&config.shell.approval_expiry)?.as_secs() as i64;
         let tx = self.write()?;
+        if let Some(id) = incident {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM incidents WHERE id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                bail!("incident not found");
+            }
+        }
         let open: i64 = tx.query_row(
             "SELECT count(*) FROM shell_requests WHERE status IN ('pending','approved')",
             [],
@@ -207,10 +252,12 @@ impl Store {
             params![id, requested_by, command, created, created + expiry],
         )?;
         tx.execute(
-            "INSERT INTO activity(timestamp,event,details) VALUES(?1,'shell.requested',?2)",
+            "INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'shell.requested',?2,?3)",
             params![
                 created,
-                json!({"id": id, "requested_by": requested_by, "command": command}).to_string()
+                incident,
+                json!({"id": id, "requested_by": requested_by,
+                    "command": casper_core::redact(&crate::operational::redact_text(command))}).to_string()
             ],
         )?;
         tx.commit()?;
@@ -255,10 +302,13 @@ impl Store {
             )
             .context("shell request not found")?;
         if expires_at <= now() {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE shell_requests SET status='expired' WHERE id=?1 AND status IN ('pending','approved')",
                 [id],
             )?;
+            if changed > 0 {
+                audit_shell(&tx, id, "shell.expired", json!({}))?;
+            }
             tx.commit()?;
             bail!("shell request has expired; request it again");
         }
@@ -270,15 +320,11 @@ impl Store {
             "UPDATE shell_requests SET status=?1,decided_by=?2,decided_at=?3 WHERE id=?4",
             params![decision, decided_by, now(), id],
         )?;
-        tx.execute(
-            format!(
-                "INSERT INTO activity(timestamp,event,details) VALUES(?1,'shell.{decision}',?2)"
-            )
-            .as_str(),
-            params![
-                now(),
-                json!({"id": id, "decided_by": decided_by}).to_string()
-            ],
+        audit_shell(
+            &tx,
+            id,
+            &format!("shell.{decision}"),
+            json!({"decided_by":decided_by}),
         )?;
         tx.commit()?;
         Ok(())
@@ -286,11 +332,22 @@ impl Store {
 
     /// Invalidate pending and approved requests past their expiry.
     pub fn expire_shell_requests(&mut self) -> Result<usize> {
-        let changed = self.conn.execute(
+        let tx = self.write()?;
+        let ids = {
+            let mut statement = tx.prepare("SELECT id FROM shell_requests WHERE status IN ('pending','approved') AND expires_at<=?1")?;
+            statement
+                .query_map([now()], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let changed = tx.execute(
             "UPDATE shell_requests SET status='expired'
              WHERE status IN ('pending','approved') AND expires_at<=?1",
             [now()],
         )?;
+        for id in ids {
+            audit_shell(&tx, &id, "shell.expired", json!({}))?;
+        }
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -320,6 +377,7 @@ impl Store {
             [&id],
             read_request,
         )?;
+        audit_shell(&tx, &id, "shell.started", json!({}))?;
         tx.commit()?;
         Ok(Some(request))
     }
@@ -337,10 +395,11 @@ impl Store {
             "UPDATE shell_requests SET status=?1,finished_at=?2,exit_code=?3,output=?4 WHERE id=?5",
             params![status, now(), exit_code, output, id],
         )?;
-        tx.execute(
-            format!("INSERT INTO activity(timestamp,event,details) VALUES(?1,'shell.{status}',?2)")
-                .as_str(),
-            params![now(), json!({"id": id, "exit_code": exit_code}).to_string()],
+        audit_shell(
+            &tx,
+            id,
+            &format!("shell.{status}"),
+            json!({"exit_code":exit_code}),
         )?;
         tx.commit()?;
         Ok(())
@@ -593,7 +652,12 @@ mod tests {
             .collect();
         assert_eq!(
             events,
-            vec!["shell.completed", "shell.approved", "shell.requested"]
+            vec![
+                "shell.completed",
+                "shell.started",
+                "shell.approved",
+                "shell.requested"
+            ]
         );
     }
 

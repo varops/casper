@@ -1,7 +1,5 @@
-//! Minimal read-only status dashboard. Loopback-only by default, optional
-//! bearer token, no mutation, no log bodies, no external assets. Serves the
-//! same evidence the read-only CLI shows: latest vitals, active incidents,
-//! and recent significant activity.
+//! Internal read-only status page and evidence-backed incident timelines.
+//! Oat CSS is bundled locally; no JavaScript, CDN, logs, or mutation routes.
 use crate::{
     collect::Sample,
     config::{Config, duration},
@@ -9,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
@@ -21,6 +19,9 @@ use std::{
 
 const MAX_CONNECTIONS: usize = 8;
 const ACTIVITY_LIMIT: usize = 10;
+const TIMELINE_LIMIT: usize = 100;
+const OAT_CSS: &str = include_str!("../assets/oat.min.css");
+const STATUS_CSS: &str = include_str!("../assets/status.css");
 
 /// Constant-time bearer-token comparison.
 fn token_ok(expected: &str, header: Option<&str>) -> bool {
@@ -46,21 +47,33 @@ struct Snapshot {
     sample: Option<Sample>,
     incidents: Vec<Incident>,
     activity: Vec<Activity>,
+    fresh: bool,
+    complete: bool,
+    /// State exists but could not be read; never shown as "no data yet".
+    unavailable: bool,
 }
 
 fn collect(config: &Config) -> Snapshot {
-    let fallback = || Snapshot {
+    let fallback = |unavailable| Snapshot {
         host: "unknown".into(),
         healthy: false,
         sample: None,
         incidents: Vec::new(),
         activity: Vec::new(),
+        fresh: false,
+        complete: false,
+        unavailable,
     };
     let Ok(store) = Store::read_only(&config.storage.path) else {
-        return fallback();
+        return fallback(config.storage.path.join("casper.db").exists());
     };
-    let sample = store.latest().ok().flatten();
-    let incidents = store.grouped_incidents().unwrap_or_default();
+    let sample_read = store.latest();
+    let unavailable = sample_read.is_err();
+    let sample = sample_read.ok().flatten();
+    // Keep every incident linkable, including correlated children and history.
+    let incident_read = store.incidents(None);
+    let readable = incident_read.is_ok();
+    let incidents = incident_read.unwrap_or_default();
     let activity = store.activity(ACTIVITY_LIMIT).unwrap_or_default();
     let host = store
         .inventory()
@@ -79,129 +92,532 @@ fn collect(config: &Config) -> Snapshot {
             .iter()
             .all(|m| s.metrics.contains_key(*m))
             && s.warnings.is_empty()
+            && (!config.services.enabled || s.services.is_some())
+            && (!config.network.enabled || s.network.is_some())
+            && (config.docker.read_only_proxy_url.is_none() || s.containers.is_some())
+            && (config.dependencies.checks.is_empty() || s.dependencies.is_some())
     });
     Snapshot {
         host,
-        healthy: fresh && active == 0 && complete,
+        healthy: fresh && active == 0 && complete && readable,
         sample,
         incidents,
         activity,
+        fresh,
+        complete: complete && readable,
+        unavailable,
     }
 }
 
-fn render_html(config: &Config) -> String {
-    let snap = collect(config);
-    let generated = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
-    let (class, banner) = if snap.sample.is_none() {
-        ("warn", "No monitoring data yet".to_string())
-    } else if snap.healthy {
-        ("ok", "All systems operational".to_string())
+fn page(title: &str, content: &str, auto_refresh: bool) -> String {
+    format!(
+        include_str!("../assets/page.html"),
+        title = escape(title),
+        content = content,
+        refresh_meta = if auto_refresh {
+            "<meta http-equiv=refresh content=30>"
+        } else {
+            ""
+        },
+        refresh_control = if auto_refresh {
+            "refreshes every 30s · <a href=\"?refresh=off\">Pause refresh</a>"
+        } else {
+            "<a href=\"\">Refresh now</a> · <a href=\"/\">Live status</a>"
+        },
+        generated = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+    )
+}
+
+fn timestamp(value: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp(value, 0)
+        .map(|t| t.format(format).to_string())
+        .unwrap_or_else(|| "Unknown time".into())
+}
+
+fn metric_value(sample: Option<&Sample>, metric: &str) -> String {
+    sample
+        .and_then(|s| s.metrics.get(metric))
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn incident_card(incident: &Incident) -> String {
+    let (variant, status) = if incident.status == "resolved" {
+        ("success", "Resolved")
     } else {
-        let active = snap
-            .incidents
-            .iter()
-            .filter(|i| i.status != "resolved")
-            .count();
+        ("danger", "Active")
+    };
+    let href = if valid_id(&incident.id) {
+        format!("/incidents/{}", incident.id)
+    } else {
+        "/".into()
+    };
+    format!(
+        "<article class=\"card incident-card {resolved}\"><div class=\"incident-top\"><a href=\"{href}\">{metric}</a>\
+         <span class=\"badge\" data-variant=\"{variant}\">{status}</span></div><p>{summary}</p>\
+         <div class=\"incident-meta\"><span>{time} · {severity}</span><a href=\"{href}\">View incident →</a></div></article>",
+        resolved = if incident.status == "resolved" {
+            "resolved"
+        } else {
+            ""
+        },
+        metric = escape(&incident.metric),
+        summary = escape(&incident.summary),
+        time = timestamp(incident.updated_at, "%b %d, %H:%M UTC"),
+        severity = escape(&incident.severity)
+    )
+}
+
+/// Bars describe actual observations, not invented uptime. Missing/partial
+/// polling coverage stays gray; above-threshold samples are not incidents.
+fn history_bars(
+    samples: &[Sample],
+    metric: &str,
+    threshold: f64,
+    interval: i64,
+    now: i64,
+) -> String {
+    let start = now - 86400;
+    let mut slots: [std::collections::BTreeSet<i64>; 48] =
+        std::array::from_fn(|_| std::collections::BTreeSet::new());
+    let mut above = [false; 48];
+    for sample in samples {
+        if sample.timestamp < start || sample.timestamp >= now {
+            continue;
+        }
+        let Some(value) = sample.metrics.get(metric).filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let index = ((sample.timestamp - start) / 1800) as usize;
+        slots[index].insert((sample.timestamp - start - index as i64 * 1800) / interval.max(1));
+        above[index] |= *value >= threshold;
+    }
+    let expected = (1800 / interval.max(1)).max(1) as usize;
+    let bars = (0..48)
+        .map(|index| {
+            let (class, label) = if above[index] {
+                ("warning", "Above threshold observed")
+            } else if slots[index].len() >= expected {
+                ("success", "Observed below threshold")
+            } else {
+                ("secondary", "No or partial observation coverage")
+            };
+            let time = timestamp(start + index as i64 * 1800, "%b %d %H:%M UTC");
+            format!("<span class=\"bar {class}\" title=\"{time}: {label}\"></span>")
+        })
+        .collect::<String>();
+    format!(
+        "<div class=\"bars\" role=\"img\" aria-label=\"{}: observed thresholds over the last 24 hours; gray means missing or partial data\">{bars}</div>\
+        <div class=\"bar-key\"><span>24 hours ago</span><span>30-minute observations · gray = incomplete</span><span>Now</span></div>",
+        escape(metric)
+    )
+}
+
+/// Five-minute peaks retain spikes without drawing lines over evidence gaps.
+fn chart(samples: &[Sample], metric: &str, now: i64) -> String {
+    let start = now - 86400;
+    let mut buckets: [Option<f64>; 288] = [None; 288];
+    for sample in samples {
+        if sample.timestamp < start || sample.timestamp >= now {
+            continue;
+        }
+        if let Some(value) = sample.metrics.get(metric).filter(|v| v.is_finite()) {
+            let index = ((sample.timestamp - start) / 300) as usize;
+            buckets[index] = Some(buckets[index].map_or(*value, |old| old.max(*value)));
+        }
+    }
+    if buckets.iter().all(Option::is_none) {
+        return "<p class=\"chart-empty\">No retained observations yet.</p>".into();
+    }
+    let mut paths = String::new();
+    let mut points = Vec::new();
+    let flush = |points: &mut Vec<String>, paths: &mut String| {
+        if !points.is_empty() {
+            paths.push_str(&format!(
+                "<polyline class=\"trace\" points=\"{}\"/>",
+                points.join(" ")
+            ));
+            points.clear();
+        }
+    };
+    for (index, value) in buckets.iter().enumerate() {
+        if let Some(value) = value {
+            let x = 24.0 + index as f64 / 287.0 * 370.0;
+            let y = 88.0 - value.clamp(0.0, 100.0) * 0.75;
+            points.push(format!("{x:.1},{y:.1}"));
+            paths.push_str(&format!(
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"1\" fill=\"var(--status-green)\"/>"
+            ));
+        } else {
+            flush(&mut points, &mut paths);
+        }
+    }
+    flush(&mut points, &mut paths);
+    format!(
+        "<svg class=\"chart\" role=\"img\" aria-label=\"{} percent: five-minute peaks over 24 hours, gaps indicate missing observations\" viewBox=\"0 0 410 110\">\
+        <line class=\"grid-line\" x1=\"24\" y1=\"13\" x2=\"394\" y2=\"13\"/><line class=\"grid-line\" x1=\"24\" y1=\"50\" x2=\"394\" y2=\"50\"/>\
+        <line class=\"grid-line\" x1=\"24\" y1=\"88\" x2=\"394\" y2=\"88\"/><text x=\"0\" y=\"16\">100</text><text x=\"6\" y=\"53\">50</text>\
+        <text x=\"12\" y=\"91\">0</text>{paths}<text x=\"24\" y=\"106\">24h ago</text><text x=\"374\" y=\"106\">Now</text></svg>",
+        escape(metric)
+    )
+}
+
+fn render_html(config: &Config, auto_refresh: bool) -> String {
+    let snap = collect(config);
+    let now = chrono::Utc::now().timestamp();
+    let active = snap
+        .incidents
+        .iter()
+        .filter(|i| i.status != "resolved")
+        .count();
+    let (variant, banner, symbol, note) = if snap.unavailable {
         (
-            "bad",
+            "warning",
+            "Monitoring state unavailable".into(),
+            "!",
+            "Retained state could not be read, so current health is unknown.",
+        )
+    } else if snap.sample.is_none() {
+        (
+            "warning",
+            "No monitoring data yet".into(),
+            "?",
+            "Waiting for the first retained observation.",
+        )
+    } else if !snap.fresh {
+        (
+            "warning",
+            "Monitoring data is stale".into(),
+            "!",
+            "The last observation is too old to establish current health.",
+        )
+    } else if active > 0 {
+        (
+            "danger",
             format!(
                 "{active} active incident{}",
                 if active == 1 { "" } else { "s" }
             ),
+            "!",
+            "Casper is tracking the incidents below. Recovery must be verified.",
+        )
+    } else if !snap.complete {
+        (
+            "warning",
+            "Monitoring coverage incomplete".into(),
+            "!",
+            "No active incident is not proof of health when configured coverage is missing.",
+        )
+    } else {
+        (
+            "success",
+            "All systems operational".into(),
+            "✓",
+            "No active incidents. All configured coverage is available.",
         )
     };
-    let vitals = ["cpu", "memory", "disk", "inodes"]
-        .iter()
-        .map(|metric| {
-            let value = snap
-                .sample
-                .as_ref()
-                .and_then(|s| s.metrics.get(*metric))
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "unknown".into());
-            format!("<div class=vital><span>{metric}</span><b>{value}</b></div>")
-        })
-        .collect::<String>();
-    let warnings = snap
-        .sample
-        .as_ref()
-        .map(|s| {
-            s.warnings
-                .iter()
-                .map(|w| format!("<li>{}</li>", escape(w)))
-                .collect::<String>()
-        })
+    let history = Store::read_only(&config.storage.path)
+        .ok()
+        .and_then(|store| store.recent_samples(now - 86400, 10000).ok())
         .unwrap_or_default();
-    let warnings = if warnings.is_empty() {
-        String::new()
-    } else {
-        format!("<h2>Coverage warnings</h2><ul class=warnlist>{warnings}</ul>")
-    };
-    let incidents = if snap.incidents.is_empty() {
-        "<p class=quiet>No incidents on record.</p>".to_string()
-    } else {
-        let rows = snap
+    let interval = duration(&config.monitoring.interval).map_or(30, |d| d.as_secs() as i64);
+    let mut components = String::new();
+    for (metric, label) in [
+        ("cpu", "CPU"),
+        ("memory", "Memory"),
+        ("disk", "Disk capacity"),
+        ("inodes", "Inodes"),
+    ] {
+        let breached = snap
+            .sample
+            .as_ref()
+            .and_then(|s| s.metrics.get(metric))
+            .is_some_and(|v| {
+                *v >= config
+                    .monitoring
+                    .thresholds
+                    .for_metric(metric)
+                    .unwrap_or(100.0)
+            });
+        let (status, class) = if !snap.fresh
+            || !snap.complete
+            || metric_value(snap.sample.as_ref(), metric) == "Unknown"
+        {
+            ("Unknown coverage", "secondary")
+        } else if snap
             .incidents
             .iter()
-            .map(|i| {
-                let status_class = if i.status == "resolved" { "resolved" } else { "open" };
+            .any(|i| i.metric == metric && i.status != "resolved")
+        {
+            ("Incident active", "danger")
+        } else if breached {
+            ("Above threshold", "warning")
+        } else {
+            ("Operational", "success")
+        };
+        let bars = history_bars(
+            &history,
+            metric,
+            config
+                .monitoring
+                .thresholds
+                .for_metric(metric)
+                .unwrap_or(100.0),
+            interval,
+            now,
+        );
+        components.push_str(&format!("<div class=\"component\"><div class=\"component-heading\"><strong>{label}</strong><span class=\"{class}\">{status}</span></div>{bars}</div>"));
+    }
+    for (enabled, label, prefix, available) in [
+        (
+            config.services.enabled,
+            "Systemd services",
+            "service:",
+            snap.sample.as_ref().is_some_and(|s| s.services.is_some()),
+        ),
+        (
+            config.network.enabled,
+            "Network",
+            "network:",
+            snap.sample.as_ref().is_some_and(|s| s.network.is_some()),
+        ),
+        (
+            config.docker.read_only_proxy_url.is_some(),
+            "Containers",
+            "container:",
+            snap.sample.as_ref().is_some_and(|s| s.containers.is_some()),
+        ),
+        (
+            !config.dependencies.checks.is_empty(),
+            "Dependencies",
+            "dependency:",
+            snap.sample
+                .as_ref()
+                .is_some_and(|s| s.dependencies.is_some()),
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let (class, status) = if !snap.fresh || !available || !snap.complete {
+            ("secondary", "Unknown coverage")
+        } else if snap
+            .incidents
+            .iter()
+            .any(|i| i.status != "resolved" && i.metric.starts_with(prefix))
+        {
+            ("danger", "Incident active")
+        } else {
+            ("success", "Operational")
+        };
+        components.push_str(&format!("<div class=\"component\"><div class=\"component-heading\"><strong>{label}</strong><span class=\"{class}\">{status}</span></div></div>"));
+    }
+    let vitals = [
+        ("cpu", "CPU"),
+        ("memory", "Memory"),
+        ("disk", "Disk"),
+        ("inodes", "Inodes"),
+    ]
+    .into_iter()
+    .map(|(metric, label)| {
+        format!(
+            "<div class=\"vital\"><span>{label}</span><strong>{}</strong></div>",
+            metric_value(snap.sample.as_ref(), metric)
+        )
+    })
+    .collect::<String>();
+    let charts = [("cpu","CPU usage"),("memory","Memory usage")].into_iter().map(|(metric,label)|format!(
+        "<article class=\"card metric-card\"><header><h3>{label}</h3><strong>{}</strong></header>{}</article>",
+        metric_value(snap.sample.as_ref(),metric),chart(&history,metric,now)
+    )).collect::<String>();
+    let warnings = snap.sample.as_ref().filter(|s| !s.warnings.is_empty()).map(|s|format!(
+        "<details class=\"warning-list\" open><summary>{} coverage warning(s)</summary><ul>{}</ul></details>",
+        s.warnings.len(),s.warnings.iter().map(|w|format!("<li>{}</li>",escape(w))).collect::<String>()
+    )).unwrap_or_default();
+    let incident_html = snap
+        .incidents
+        .iter()
+        .filter(|i| i.status != "resolved")
+        .map(incident_card)
+        .collect::<String>();
+    let incident_html = if incident_html.is_empty() {
+        "<p class=\"empty-state\">No active incidents.</p>".into()
+    } else {
+        incident_html
+    };
+    let mut past = String::new();
+    let mut last_day = String::new();
+    for incident in snap.incidents.iter().filter(|i| i.status == "resolved") {
+        let day = timestamp(incident.updated_at, "%B %d, %Y");
+        if day != last_day {
+            past.push_str(&format!("<h3 class=\"history-date\">{day}</h3>"));
+            last_day = day;
+        }
+        past.push_str(&incident_card(incident));
+    }
+    if past.is_empty() {
+        past = "<p class=\"empty-state\">No incidents on record in resolved history.</p>".into();
+    }
+    let content = format!(
+        "<div class=\"overview-header\"><p class=\"eyebrow\">Host status</p><h1 class=\"page-title\">{host}</h1><p class=\"subtitle\">Your resident SRE is watching. Quiet is a good thing.</p></div>\
+         <section class=\"health-banner {variant}\" aria-label=\"Current health\"><span class=\"health-symbol\" aria-hidden=\"true\">{symbol}</span><div><h2>{banner}</h2><p>{note}</p></div></section>\
+         <div class=\"section-heading\"><h2>System status</h2><small>Last 24 hours · retained observations</small></div><section class=\"card components\" aria-label=\"Monitored components\">{components}</section>{warnings}\
+         <div class=\"section-heading\"><h2>System metrics</h2><small>24h · 5-minute peaks, not averages</small></div><div class=\"metric-grid\">{charts}</div><h2 class=\"eyebrow\">Vitals</h2><div class=\"vitals\">{vitals}</div>\
+         <section id=\"incidents\"><div class=\"section-heading\"><h2>Active incidents</h2><small>{active} active</small></div>{incident_html}</section>\
+         <section id=\"history\"><div class=\"section-heading\"><h2>Past incidents</h2><small>Retained incident history</small></div>{past}</section>",
+        host = escape(&snap.host)
+    );
+    page(&format!("{} status", snap.host), &content, auto_refresh)
+}
+
+fn bounded(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}… (truncated; full retained result is available through the CLI)",
+        &text[..end]
+    )
+}
+
+struct TimelineEntry {
+    activity: Activity,
+    update: crate::updates::Update,
+}
+
+struct IncidentDetail {
+    incident: Incident,
+    entries: Vec<TimelineEntry>,
+    older: Option<i64>,
+}
+
+fn incident_detail(
+    config: &Config,
+    id: &str,
+    before: Option<i64>,
+) -> Result<Option<IncidentDetail>> {
+    let store = Store::read_only(&config.storage.path)?;
+    let Some(incident) = store.incidents(Some(id))?.into_iter().next() else {
+        return Ok(None);
+    };
+    let mut activity = store.incident_activity(id, before, TIMELINE_LIMIT + 1)?;
+    let older = if activity.len() > TIMELINE_LIMIT {
+        activity.truncate(TIMELINE_LIMIT);
+        activity.last().map(|a| a.id)
+    } else {
+        None
+    };
+    activity.sort_by_key(|entry| (entry.timestamp, entry.id));
+    let mut entries = Vec::new();
+    for mut activity in activity {
+        // Older Casper versions retained diagnoses only on the job. Do not
+        // attach a later attempt's result to an earlier completion event.
+        if activity.event == "investigation.completed"
+            && activity.details["diagnosis"].is_null()
+            && let Some(id) = activity.details["investigation_id"].as_str()
+            && let Some(job) = store.investigations(Some(id), 1)?.into_iter().next()
+            && job.status == "completed"
+            && job.updated_at == activity.timestamp
+        {
+            activity.details["diagnosis"] = job
+                .result
+                .and_then(|r| r.get("diagnosis").cloned())
+                .unwrap_or_default();
+        }
+        if let Some(update) = crate::updates::from_event(&activity.event, &activity.details) {
+            entries.push(TimelineEntry { activity, update });
+        }
+    }
+    Ok(Some(IncidentDetail {
+        incident,
+        entries,
+        older,
+    }))
+}
+
+fn render_incident(detail: &IncidentDetail) -> String {
+    let incident = &detail.incident;
+    let status = if incident.status == "resolved" {
+        "Resolved"
+    } else {
+        "Active"
+    };
+    let variant = if incident.status == "resolved" {
+        "success"
+    } else {
+        "danger"
+    };
+    let mut timeline = String::new();
+    for entry in &detail.entries {
+        let sections = entry
+            .update
+            .sections
+            .iter()
+            .map(|section| {
+                let class = if section.title == "Recommended remedy (not executed)" {
+                    "remedy"
+                } else {
+                    ""
+                };
                 format!(
-                    "<tr><td><code>{}</code></td><td class={status_class}>{}</td><td>{}</td><td>{}</td></tr>",
-                    escape(&i.metric),
-                    escape(&i.status),
-                    escape(&i.summary),
-                    i.reopen_count
+                    "<div class=\"{class}\"><h4>{}</h4><p class=\"update-text\">{}</p></div>",
+                    escape(&section.title),
+                    escape(&bounded(&section.text, 3000))
                 )
             })
             .collect::<String>();
-        format!(
-            "<table><tr><th>Signal</th><th>Status</th><th>Summary</th><th>Reopens</th></tr>{rows}</table>"
-        )
-    };
-    let activity = if snap.activity.is_empty() {
-        "<p class=quiet>Quiet: no significant transitions recorded.</p>".to_string()
-    } else {
-        let items = snap
-            .activity
-            .iter()
-            .map(|a| {
-                let time = chrono::DateTime::from_timestamp(a.timestamp, 0)
-                    .map(|t| t.format("%m-%d %H:%M").to_string())
-                    .unwrap_or_default();
-                format!("<li><time>{time}</time> {}</li>", escape(&a.event))
-            })
-            .collect::<String>();
-        format!("<ul class=activity>{items}</ul>")
-    };
-    format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8>\
-         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <meta http-equiv=refresh content=30>\
-         <title>Casper status · {host}</title><style>\
-         body{{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;color:#1a1a2e}}\
-         header{{display:flex;justify-content:space-between;align-items:baseline;color:#555}}\
-         .banner{{padding:1rem 1.25rem;border-radius:.5rem;font-weight:600;margin:1rem 0}}\
-         .ok{{background:#e7f6e7;color:#1b5e20}}.warn{{background:#fff4e0;color:#7a4d00}}\
-         .bad{{background:#fdecea;color:#9c1c1c}}\
-         .vitals{{display:grid;grid-template-columns:repeat(4,1fr);gap:.5rem}}\
-         .vital{{border:1px solid #ddd;border-radius:.5rem;padding:.75rem;text-align:center}}\
-         .vital span{{display:block;color:#777;font-size:.8rem}}.vital b{{font-size:1.2rem}}\
-         table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:.4rem;text-align:left;font-size:.9rem}}\
-         .open{{color:#9c1c1c;font-weight:600}}.resolved{{color:#1b5e20}}\
-         .activity,.warnlist{{list-style:none;padding:0}}.activity li{{padding:.25rem 0;border-bottom:1px solid #f4f4f4;font-size:.9rem}}\
-         time{{color:#999;margin-right:.5rem}}.quiet{{color:#888}}\
-         footer{{margin-top:2rem;color:#999;font-size:.8rem}}\
-         </style></head><body>\
-         <header><h1>Casper status</h1><span>{host}</span></header>\
-         <div class=\"banner {class}\">{banner}</div>\
-         <h2>Vitals</h2><div class=vitals>{vitals}</div>\
-         {warnings}\
-         <h2>Incidents</h2>{incidents}\
-         <h2>Recent activity</h2>{activity}\
-         <footer>Generated {generated} · read-only snapshot · refreshes every 30s · Casper by VarOps</footer>\
-         </body></html>",
-        host = escape(&snap.host)
-    )
+        timeline.push_str(&format!(
+            "<li class=\"timeline-item {variant}\"><time class=\"timeline-time\" datetime=\"{iso}\">{day}<span>{time}</span></time>\
+             <article class=\"card update-card\"><h3>{title}</h3><p>{summary}</p>{sections}<div class=\"update-event\">{event}</div></article></li>",
+            variant=entry.update.variant,
+            iso=timestamp(entry.activity.timestamp,"%Y-%m-%dT%H:%M:%SZ"),
+            day=timestamp(entry.activity.timestamp,"%b %d, %Y"),
+            time=timestamp(entry.activity.timestamp,"%H:%M:%S UTC"),
+            title=escape(&entry.update.title), summary=escape(&bounded(&entry.update.summary,2000)), event=escape(&entry.activity.event)
+        ));
+    }
+    if timeline.is_empty() {
+        timeline = "<li class=\"empty-state\">No retained updates for this incident.</li>".into();
+    }
+    let pagination = detail
+        .older
+        .map(|before| {
+            format!(
+                "<a href=\"/incidents/{}?before={before}\">Older updates →</a>",
+                escape(&incident.id)
+            )
+        })
+        .unwrap_or_default();
+    let content = format!(
+        "<nav class=\"breadcrumb\" aria-label=\"Breadcrumb\"><a href=\"/\">Status</a><span>/</span><a href=\"/#incidents\">Incidents</a><span>/</span>{metric}</nav>\
+         <p class=\"eyebrow\">Incident details</p><div class=\"incident-top\"><h1 class=\"page-title\">{metric}</h1><span class=\"badge\" data-variant=\"{variant}\">{status}</span></div>\
+         <p class=\"subtitle\">{summary}</p><article class=\"card incident-overview\"><dl><div><dt>Detected</dt><dd>{detected}</dd></div><div><dt>Last update</dt><dd>{updated}</dd></div>\
+         <div><dt>Severity / reopens</dt><dd>{severity} / {reopens}</dd></div></dl><p class=\"component-note\">{id}</p></article>\
+         <div class=\"section-heading\"><h2>Agent timeline</h2><small>Oldest to newest · UTC</small></div>\
+         <p class=\"subtitle\">The same evidence-backed updates used in Slack. Recommendations are not executed fixes.</p><br>\
+         <ol class=\"timeline\">{timeline}</ol><nav class=\"timeline-pagination\" aria-label=\"Timeline pagination\">{pagination}<a href=\"/incidents/{id}\">Latest updates</a></nav>",
+        metric = escape(&incident.metric),
+        summary = escape(&incident.summary),
+        severity = escape(&incident.severity),
+        id = escape(&incident.id),
+        detected = timestamp(incident.detected_at, "%b %d, %H:%M UTC"),
+        updated = timestamp(incident.updated_at, "%b %d, %H:%M UTC"),
+        reopens = incident.reopen_count
+    );
+    page(&format!("Incident {}", incident.metric), &content, false)
 }
 
 fn json(config: &Config, what: &str) -> Result<String> {
@@ -224,13 +640,29 @@ struct Request {
     method: String,
     path: String,
     authorization: Option<String>,
+    before: Option<i64>,
+    auto_refresh: bool,
 }
 
 fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(None);
+    // Browsers open speculative connections that may never send a request;
+    // answering those with 400 poisons the socket they later reuse.
+    match (&mut reader).take(513).read_line(&mut request_line) {
+        Ok(0) => return Ok(None),
+        Err(error)
+            if request_line.is_empty()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+        {
+            return Ok(None);
+        }
+        result => {
+            result?;
+        }
     }
     if request_line.len() > 512 {
         anyhow::bail!("request line too long");
@@ -243,7 +675,11 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
     let mut total = request_line.len();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if (&mut reader)
+            .take((8193 - total) as u64)
+            .read_line(&mut line)?
+            == 0
+        {
             break;
         }
         total += line.len();
@@ -261,23 +697,51 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
             authorization = Some(value.trim().to_string());
         }
     }
+    let before = path.split_once('?').and_then(|(_, query)| {
+        query.split('&').find_map(|field| {
+            let (key, value) = field.split_once('=')?;
+            (key == "before")
+                .then(|| value.parse::<i64>().ok().filter(|v| *v > 0))
+                .flatten()
+        })
+    });
+    let auto_refresh = !path
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|field| field == "refresh=off"));
     let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
     Ok(Some(Request {
         method: method.to_string(),
         path,
         authorization,
+        before,
+        auto_refresh,
     }))
 }
 
-fn respond(stream: &mut TcpStream, status: u16, label: &str, content_type: &str, body: &str) {
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    label: &str,
+    content_type: &str,
+    body: &str,
+    head: bool,
+) {
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} {label}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {status} {label}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+         cache-control: private, no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n\
+         x-robots-tag: noindex, nofollow, noarchive\r\n\
+         content-security-policy: default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         connection: close\r\n\r\n{}",
+        body.len(),
+        if head { "" } else { body }
     );
 }
 
 fn handle(mut stream: TcpStream, config: &Config) {
+    // BSD-derived systems hand out accepted sockets that inherit the
+    // listener's non-blocking mode, which truncates larger responses.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let request = match read_request(&stream) {
@@ -290,17 +754,20 @@ fn handle(mut stream: TcpStream, config: &Config) {
                 "Bad Request",
                 "text/plain",
                 "bad request\n",
+                false,
             );
             return;
         }
     };
-    if request.method != "GET" && request.method != "HEAD" {
+    let head = request.method == "HEAD";
+    if request.method != "GET" && !head {
         respond(
             &mut stream,
             405,
             "Method Not Allowed",
             "text/plain",
             "read-only dashboard\n",
+            false,
         );
         return;
     }
@@ -313,38 +780,64 @@ fn handle(mut stream: TcpStream, config: &Config) {
             "Unauthorized",
             "text/plain",
             "missing or invalid bearer token\n",
+            head,
         );
         return;
     }
-    match request.path.as_str() {
-        "/" => respond(
-            &mut stream,
+    let result: Result<(u16, &str, String)> = match request.path.as_str() {
+        "/" => Ok((
             200,
-            "OK",
             "text/html; charset=utf-8",
-            &render_html(config),
-        ),
+            render_html(config, request.auto_refresh),
+        )),
+        "/assets/oat.min.css" => Ok((200, "text/css; charset=utf-8", OAT_CSS.into())),
+        "/assets/status.css" => Ok((200, "text/css; charset=utf-8", STATUS_CSS.into())),
         "/api/status" | "/api/incidents" | "/api/activity" => {
-            let name = request.path.trim_start_matches("/api/");
-            match json(config, name) {
-                Ok(body) => respond(&mut stream, 200, "OK", "application/json", &body),
-                Err(_) => respond(
-                    &mut stream,
-                    500,
-                    "Internal Server Error",
-                    "text/plain",
-                    "error\n",
-                ),
+            json(config, request.path.trim_start_matches("/api/"))
+                .map(|body| (200, "application/json", body))
+        }
+        path => {
+            let route = path
+                .strip_prefix("/incidents/")
+                .map(|id| (id, false))
+                .or_else(|| path.strip_prefix("/api/incidents/").map(|id| (id, true)));
+            if let Some((id, api)) = route.filter(|(id, _)| valid_id(id)) {
+                incident_detail(config,id,request.before).and_then(|detail| {
+                    match detail {
+                        Some(detail) if api => {
+                            let incident = &detail.incident;
+                            let value = serde_json::json!({
+                                "incident": {
+                                    "id":incident.id,"metric":incident.metric,"status":incident.status,
+                                    "severity":incident.severity,"summary":incident.summary,
+                                    "detected_at":incident.detected_at,"updated_at":incident.updated_at,
+                                    "resolved_at":incident.resolved_at,"reopen_count":incident.reopen_count
+                                },
+                                "updates": detail.entries.iter().map(|entry|serde_json::json!({
+                                    "id":entry.activity.id,"timestamp":entry.activity.timestamp,
+                                    "event":entry.activity.event,"update":entry.update
+                                })).collect::<Vec<_>>(),
+                                "older_before":detail.older
+                            });
+                            Ok((200,"application/json",serde_json::to_string(&value)?))
+                        }
+                        Some(detail) => Ok((200,"text/html; charset=utf-8",render_incident(&detail))),
+                        None => Ok((404,"text/plain","incident not found\n".into())),
+                    }
+                })
+            } else {
+                Ok((404, "text/plain", "unknown path\n".into()))
             }
         }
-        _ => respond(
-            &mut stream,
-            404,
-            "Not Found",
-            "text/plain",
-            "unknown path\n",
-        ),
-    }
+    };
+    let (status, content_type, body) =
+        result.unwrap_or_else(|_| (503, "text/plain", "monitoring state unavailable\n".into()));
+    let label = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Service Unavailable",
+    };
+    respond(&mut stream, status, label, content_type, &body, head);
 }
 
 pub struct Worker {
@@ -414,6 +907,267 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn sample(timestamp: i64, memory: f64) -> Sample {
+        Sample {
+            timestamp,
+            metrics: BTreeMap::from([
+                ("cpu".into(), 10.0),
+                ("memory".into(), memory),
+                ("disk".into(), 20.0),
+                ("inodes".into(), 5.0),
+            ]),
+            warnings: vec![],
+            services: None,
+            boot_id: None,
+            network: None,
+            containers: None,
+            dependencies: None,
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, Config, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.path = dir.path().join("state");
+        config.services.enabled = false;
+        config.network.enabled = false;
+        config.journal.enabled = false;
+        let store = Store::open(&config.storage.path).unwrap();
+        (dir, config, store)
+    }
+
+    #[test]
+    fn stale_and_incomplete_coverage_never_show_an_operational_banner() {
+        let (_dir, config, mut store) = setup();
+        let now = chrono::Utc::now().timestamp();
+        store.record(&sample(now - 1000, 10.0), &config).unwrap();
+        let html = render_html(&config, true);
+        assert!(html.contains("Monitoring data is stale"), "{html}");
+        assert!(!html.contains("<h2>All systems operational"));
+        let mut latest = sample(now, 10.0);
+        latest
+            .warnings
+            .push("Missing configured coverage <script>".into());
+        store.record(&latest, &config).unwrap();
+        let html = render_html(&config, true);
+        assert!(html.contains("Monitoring coverage incomplete"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+        store.record(&sample(now + 1, 10.0), &config).unwrap();
+        assert!(render_html(&config, true).contains("Monitoring data is stale"));
+    }
+
+    #[test]
+    fn history_and_charts_do_not_invent_uptime_or_bridge_gaps() {
+        let now = 86400;
+        assert!(!history_bars(&[], "memory", 90.0, 30, now).contains("bar success"));
+        let duplicated = vec![sample(0, 10.0); 60];
+        assert!(!history_bars(&duplicated, "memory", 90.0, 30, now).contains("bar success"));
+        let coverage = (0..60).map(|i| sample(i * 30, 10.0)).collect::<Vec<_>>();
+        assert_eq!(
+            history_bars(&coverage, "memory", 90.0, 30, now)
+                .matches("bar success")
+                .count(),
+            1
+        );
+        let html = chart(&[sample(100, 10.0), sample(1000, 30.0)], "memory", now);
+        assert_eq!(html.matches("<polyline").count(), 2);
+        assert!(chart(&[], "memory", now).contains("No retained observations"));
+    }
+
+    #[test]
+    fn linked_command_lifecycle_requires_observed_recovery() {
+        let (_dir, mut config, mut store) = setup();
+        config.shell.enabled = true;
+        let now = chrono::Utc::now().timestamp();
+        store.record(&sample(now - 30, 95.0), &config).unwrap();
+        store.record(&sample(now, 95.0), &config).unwrap();
+        let id = store.incidents(None).unwrap()[0].id.clone();
+        assert!(
+            store
+                .create_shell_request_for_incident("cli", "uptime", &config, Some("inc_missing"))
+                .is_err()
+        );
+        let request = store
+            .create_shell_request_for_incident("cli", "uptime", &config, Some(&id))
+            .unwrap();
+        assert!(store.claim_approved_shell().unwrap().is_none());
+        store.decide_shell_request(&request, true, "cli").unwrap();
+        assert_eq!(store.claim_approved_shell().unwrap().unwrap().id, request);
+        store
+            .finish_shell_request(&request, "completed", Some(0), "up 3 days")
+            .unwrap();
+        let detail = incident_detail(&config, &id, None).unwrap().unwrap();
+        assert_ne!(detail.incident.status, "resolved");
+        for event in [
+            "shell.requested",
+            "shell.approved",
+            "shell.started",
+            "shell.completed",
+        ] {
+            assert!(
+                detail
+                    .entries
+                    .iter()
+                    .any(|entry| entry.activity.event == event)
+            );
+        }
+        assert!(
+            !detail
+                .entries
+                .iter()
+                .any(|entry| entry.update.title == "Recovery verified")
+        );
+        for i in 1..=config.monitoring.recovery_samples {
+            store
+                .record(&sample(now + i64::from(i) * 30, 10.0), &config)
+                .unwrap();
+        }
+        let detail = incident_detail(&config, &id, None).unwrap().unwrap();
+        assert_eq!(detail.incident.status, "resolved");
+        assert_eq!(
+            detail.entries.last().unwrap().update.title,
+            "Recovery verified"
+        );
+    }
+
+    #[test]
+    fn incident_timeline_filters_before_limiting_and_survives_job_pruning() {
+        let (_dir, config, mut store) = setup();
+        let now = chrono::Utc::now().timestamp();
+        store.record(&sample(now - 30, 95.0), &config).unwrap();
+        store.record(&sample(now, 95.0), &config).unwrap();
+        let id = store.incidents(None).unwrap()[0].id.clone();
+        let diagnosis = json!({"summary":"A worker grew unexpectedly <script>","facts":[],
+            "hypotheses":[],"uncertainty":["Cause not confirmed"],
+            "recommendations":["Inspect the worker before restarting it."]});
+        store.conn.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'investigation.completed',?2,?3)",
+            rusqlite::params![now,&id,json!({"investigation_id":"inv_pruned","diagnosis":diagnosis}).to_string()]).unwrap();
+        for _ in 0..150 {
+            store.conn.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'incident.detected','inc_unrelated','{}')",[now]).unwrap();
+        }
+        let detail = incident_detail(&config, &id, None).unwrap().unwrap();
+        assert_eq!(detail.entries.len(), 2);
+        let html = render_incident(&detail);
+        assert!(html.contains("Incident detected"));
+        assert!(html.contains("Recommended remedy (not executed)"));
+        assert!(html.contains("Inspect the worker"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("inc_unrelated"));
+        // Importing an older event must not put it after a newer update.
+        store.conn.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'investigation.started',?2,'{\"attempt\":1}')",
+            rusqlite::params![now-100,&id]).unwrap();
+        let chronological = incident_detail(&config, &id, None).unwrap().unwrap();
+        assert!(
+            chronological
+                .entries
+                .windows(2)
+                .all(|pair| pair[0].activity.timestamp <= pair[1].activity.timestamp)
+        );
+        assert!(
+            incident_detail(&config, "inc_missing", None)
+                .unwrap()
+                .is_none()
+        );
+        for _ in 0..110 {
+            store.conn.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'investigation.started',?2,'{\"attempt\":1}')",
+                rusqlite::params![now,id]).unwrap();
+        }
+        let newest = incident_detail(&config, &id, None).unwrap().unwrap();
+        assert_eq!(newest.entries.len(), TIMELINE_LIMIT);
+        let older = incident_detail(&config, &id, newest.older)
+            .unwrap()
+            .unwrap();
+        assert!(
+            older
+                .entries
+                .iter()
+                .any(|entry| entry.activity.event == "incident.detected")
+        );
+        assert!(
+            older.entries.last().unwrap().activity.id < newest.entries.first().unwrap().activity.id
+        );
+        assert_eq!(older.entries.first().unwrap().activity.timestamp, now - 100);
+    }
+
+    fn http(config: &Config, method: &str, path: &str, auth: bool) -> String {
+        let mut stream = TcpStream::connect(&config.dashboard.listen).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let header = if auth {
+            "Authorization: Bearer test-dashboard-token\r\n"
+        } else {
+            ""
+        };
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{header}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn assets_details_and_apis_are_authenticated_read_only_and_head_has_no_body() {
+        let (_dir, mut config, mut store) = setup();
+        config.dashboard.listen = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        config.dashboard.token = Some("test-dashboard-token".into());
+        let now = chrono::Utc::now().timestamp();
+        store.record(&sample(now - 30, 95.0), &config).unwrap();
+        store.record(&sample(now, 95.0), &config).unwrap();
+        let id = store.incidents(None).unwrap()[0].id.clone();
+        let _worker = Worker::start(&config).unwrap();
+        for path in [
+            "/",
+            "/assets/oat.min.css",
+            "/assets/status.css",
+            &format!("/incidents/{id}"),
+            &format!("/api/incidents/{id}"),
+        ] {
+            assert!(http(&config, "GET", path, false).starts_with("HTTP/1.1 401"));
+            let response = http(&config, "GET", path, true);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("cache-control: private, no-store"));
+            assert!(response.contains("x-robots-tag: noindex"));
+        }
+        // An idle speculative connection is closed without a response.
+        let mut idle = TcpStream::connect(&config.dashboard.listen).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut silent = String::new();
+        idle.read_to_string(&mut silent).unwrap();
+        assert!(silent.is_empty(), "{silent}");
+        let css = http(&config, "GET", "/assets/oat.min.css", true);
+        assert!(css.ends_with(OAT_CSS), "the full stylesheet is delivered");
+        let head = http(&config, "HEAD", "/assets/oat.min.css", true);
+        assert!(head.ends_with("\r\n\r\n"));
+        let overview = http(&config, "GET", "/", true);
+        assert!(overview.contains("http-equiv=refresh"));
+        assert!(overview.contains("Pause refresh"));
+        let paused = http(&config, "GET", "/?refresh=off", true);
+        assert!(!paused.contains("http-equiv=refresh"));
+        assert!(paused.contains("Refresh now"));
+        assert!(
+            !http(&config, "GET", &format!("/incidents/{id}"), true).contains("http-equiv=refresh")
+        );
+        assert!(
+            http(&config, "POST", &format!("/incidents/{id}"), true).starts_with("HTTP/1.1 405")
+        );
+        assert!(
+            http(&config, "GET", "/incidents/../../etc/passwd", true).starts_with("HTTP/1.1 404")
+        );
+        assert!(http(&config, "GET", "/incidents/inc_missing", true).starts_with("HTTP/1.1 404"));
+    }
 
     #[test]
     fn token_comparison_is_exact_and_constant_time() {
@@ -446,7 +1200,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.storage.path = dir.path().join("state");
-        let html = render_html(&config);
+        let html = render_html(&config, true);
         assert!(html.contains("No monitoring data yet"));
         assert!(html.contains("http-equiv=refresh"));
         assert!(!html.contains("<script"));

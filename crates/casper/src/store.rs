@@ -181,12 +181,12 @@ impl Store {
         // journal mode are persisted in the database itself.
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 9 {
+        if version > 10 {
             bail!("database schema is newer than this Casper version");
         }
         // The migration batch runs only when the schema predates this binary;
         // running it on every open would dirty page 1 on each worker cycle.
-        if version < 9 {
+        if version < 10 {
             // Re-check the version inside the write transaction: a process
             // that waited on BEGIN IMMEDIATE sees the finished migration and
             // must not re-run the ALTERs (duplicate columns).
@@ -306,6 +306,7 @@ impl Store {
                 }
                 conn.execute_batch("PRAGMA user_version=9;")?;
             }
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS activity_incident ON activity(incident_id,timestamp,id); PRAGMA user_version=10;")?;
             conn.execute_batch("COMMIT;")?;
         }
         Ok(Self { conn })
@@ -835,6 +836,56 @@ impl Store {
                             Box::new(e),
                         )
                     })?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Newest first; filtering happens before the bound so unrelated
+    /// activity cannot hide this incident's timeline. Reads never mutate state.
+    pub fn incident_activity(
+        &self,
+        incident: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Activity>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id,timestamp,event,incident_id,details FROM activity
+             WHERE incident_id=?1 AND (?2 IS NULL OR (timestamp,id) <
+               (SELECT timestamp,id FROM activity WHERE id=?2 AND incident_id=?1))
+             ORDER BY timestamp DESC,id DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![incident, before, limit.min(201) as i64], |r| {
+            let details: String = r.get(4)?;
+            Ok(Activity {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                event: r.get(2)?,
+                incident_id: r.get(3)?,
+                details: serde_json::from_str(&details).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn recent_samples(&self, since: i64, limit: usize) -> Result<Vec<Sample>> {
+        let mut statement = self.conn.prepare(
+            "SELECT data FROM samples WHERE timestamp>=?1 ORDER BY timestamp DESC,id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![since, limit.min(10000) as i64], |r| {
+            let data: String = r.get(0)?;
+            serde_json::from_str(&data).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2032,7 +2083,7 @@ mod tests {
             s.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            9
+            10
         );
         // Migration also creates the webhook, Slack, and shell queues on older databases.
         assert_eq!(
@@ -2143,7 +2194,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            9
+            10
         );
     }
     #[test]

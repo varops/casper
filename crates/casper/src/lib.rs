@@ -14,4 +14,5 @@ pub mod operational;
 pub mod shell;
 pub mod slack;
 pub mod store;
+pub mod updates;
 pub mod webhook;

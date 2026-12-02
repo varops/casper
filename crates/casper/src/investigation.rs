@@ -164,10 +164,15 @@ pub(crate) fn queue_transitions(
             )?;
             continue;
         }
-        tx.execute("INSERT OR IGNORE INTO investigations
+        let job = format!("inv_{}", Uuid::new_v4().simple());
+        let changed = tx.execute("INSERT OR IGNORE INTO investigations
             (id,source_key,incident_id,question,status,created_at,updated_at,next_at)
             VALUES(?1,?2,?3,'Investigate this incident using retained evidence.','queued',?4,?4,?4)",
-            params![format!("inv_{}",Uuid::new_v4().simple()),key,id,timestamp])?;
+            params![job,key,id,timestamp])?;
+        if changed > 0 {
+            tx.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'investigation.queued',?2,?3)",
+                params![timestamp,id,json!({"investigation_id":job}).to_string()])?;
+        }
     }
     Ok(())
 }
@@ -205,6 +210,8 @@ impl Store {
             VALUES(?1,?2,?3,'queued',?4,?4,?4)",
             params![id, incident, clean(question, Some(ai)), now()],
         )?;
+        tx.execute("INSERT INTO activity(timestamp,event,incident_id,details) VALUES(?1,'investigation.queued',?2,?3)",
+            params![now(),incident,json!({"investigation_id":id}).to_string()])?;
         tx.commit()?;
         Ok(id)
     }
@@ -271,6 +278,9 @@ impl Store {
             lease=?1,next_at=?2,updated_at=?3 WHERE id=?4",
             params![lease, until, timestamp, found],
         )?;
+        tx.execute("INSERT INTO activity(timestamp,event,incident_id,details)
+            SELECT ?1,'investigation.started',incident_id,?2 FROM investigations WHERE id=?3",
+            params![timestamp,json!({"investigation_id":found,"attempt":tx.query_row("SELECT attempts FROM investigations WHERE id=?1",[&found],|r|r.get::<_,u32>(0))?}).to_string(),found])?;
         tx.commit()?;
         let job = self.investigations(Some(&found), 1)?.remove(0);
         Ok(Some(Claimed { job, lease }))
@@ -299,6 +309,10 @@ impl Store {
                 )
             }
         };
+        let diagnosis = result
+            .as_deref()
+            .and_then(|result| serde_json::from_str::<Value>(result).ok())
+            .and_then(|result| result.get("diagnosis").cloned());
         let tx = self.write()?;
         let changed = tx.execute(
             "UPDATE investigations SET status=?1,result=?2,error=?3,
@@ -320,8 +334,9 @@ impl Store {
                     now(),
                     format!("investigation.{status}"),
                     claimed.job.incident_id,
-                    json!({"investigation_id":claimed.job.id,"attempt":claimed.job.attempts})
-                        .to_string()
+                    json!({"investigation_id":claimed.job.id,"attempt":claimed.job.attempts,
+                        "diagnosis":diagnosis,"error":error})
+                    .to_string()
                 ],
             )?;
         }

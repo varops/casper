@@ -24,7 +24,7 @@ const MAX_REPLY: usize = 3500;
 const MAX_MESSAGE: usize = 4096;
 /// The webhook queue's significant transitions, plus the shell request
 /// lifecycle (requests must be visible so they can be approved).
-const CURATED: [&str; 11] = [
+const CURATED: [&str; 18] = [
     "incident.detected",
     "incident.reopened",
     "incident.resolved",
@@ -36,6 +36,13 @@ const CURATED: [&str; 11] = [
     "shell.completed",
     "shell.failed",
     "shell.timeout",
+    "shell.started",
+    "shell.expired",
+    "investigation.queued",
+    "investigation.started",
+    "investigation.skipped",
+    "investigation.completed",
+    "investigation.failed",
 ];
 
 /// One deliverable event. The source key makes re-delivery after a crash
@@ -96,12 +103,28 @@ impl Store {
         drop(statement);
         let mut events = Vec::new();
         for (row, timestamp, event, incident_id, details) in rows {
+            let mut details: Value =
+                serde_json::from_str(&details).unwrap_or(Value::String(details));
+            // Legacy completion activity did not retain the diagnosis. Only
+            // use the matching terminal job, never a later attempt's result.
+            if event == "investigation.completed"
+                && details["diagnosis"].is_null()
+                && let Some(id) = details["investigation_id"].as_str()
+                && let Some(job) = self.investigations(Some(id), 1)?.into_iter().next()
+                && job.status == "completed"
+                && job.updated_at == timestamp
+            {
+                details["diagnosis"] = job
+                    .result
+                    .and_then(|r| r.get("diagnosis").cloned())
+                    .unwrap_or_default();
+            }
             events.push(SlackEvent {
                 source: EventSource::Activity(row),
                 event_type: event,
                 timestamp,
                 incident_id,
-                details: serde_json::from_str(&details).unwrap_or(Value::String(details)),
+                details,
                 host: host.clone(),
             });
         }
@@ -110,7 +133,11 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT id,incident_id,status,updated_at FROM investigations
              WHERE status IN ('completed','failed')
-               AND id NOT IN (SELECT id FROM slack_jobs) LIMIT 64",
+               AND id NOT IN (SELECT id FROM slack_jobs)
+               AND id NOT IN (SELECT json_extract(details,'$.investigation_id') FROM activity
+                   WHERE event IN ('investigation.completed','investigation.failed')
+                     AND json_extract(details,'$.investigation_id') IS NOT NULL)
+               LIMIT 64",
         )?;
         let jobs = statement
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -188,6 +215,26 @@ fn notify_text(event: &SlackEvent) -> String {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
     };
+    if !matches!(
+        event.event_type.as_str(),
+        "investigation.completed" | "investigation.failed"
+    ) && let Some(update) = crate::updates::from_event(&event.event_type, &event.details)
+    {
+        let label = match event.event_type.as_str() {
+            "incident.resolved" => "incident resolved".to_string(),
+            _ => update.title.to_lowercase(),
+        };
+        return clipped(format!(
+            "[{}] {label}\n{}\n{}",
+            slack_text(host, 120),
+            slack_text(&update.summary, 2500),
+            event
+                .incident_id
+                .as_deref()
+                .map(|id| format!("Incident: {}", slack_text(id, 120)))
+                .unwrap_or_default()
+        ));
+    }
     match event.event_type.as_str() {
         "incident.detected" => format!(
             ":red_circle: [{host}] incident detected: {}",
@@ -278,6 +325,7 @@ struct StoreView<'a> {
     store: &'a mut Store,
     ai: Option<&'a crate::config::Ai>,
     config: &'a Config,
+    incident: Option<String>,
 }
 
 impl View for StoreView<'_> {
@@ -307,7 +355,12 @@ impl View for StoreView<'_> {
         if !self.config.shell.enabled {
             bail!("shell execution is not enabled on this host");
         }
-        self.store.create_shell_request(by, command, self.config)
+        self.store.create_shell_request_for_incident(
+            by,
+            command,
+            self.config,
+            self.incident.as_deref(),
+        )
     }
     fn shell_decide(&mut self, id: &str, approve: bool, by: &str) -> Result<()> {
         self.store.decide_shell_request(id, approve, by)
@@ -357,54 +410,22 @@ fn investigation_text(header: &str, diagnosis: &Value, error: Option<&str>) -> S
             None => format!("{header}\nAnalysis and recommended remedy are unavailable."),
         };
     };
-    let facts = diagnosis
-        .facts
-        .iter()
-        .map(|fact| format!("• {} [{}]", fact.statement, fact.evidence.join(", ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let hypotheses = diagnosis
-        .hypotheses
-        .iter()
-        .map(|hypothesis| {
-            let confidence = match hypothesis.confidence {
-                crate::investigation::Confidence::Low => "low",
-                crate::investigation::Confidence::Medium => "medium",
-                crate::investigation::Confidence::High => "high",
-            };
-            format!("• {} ({confidence} confidence)", hypothesis.statement)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let bullets = |items: &[String]| {
-        items
-            .iter()
-            .map(|s| format!("• {s}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let mut reply = format!(
-        "{header}\n*Analysis*\n{}",
-        slack_text(&diagnosis.summary, 500)
-    );
-    for (label, text, limit) in [
-        ("Observed facts", facts, 500),
-        ("Possible causes", hypotheses, 500),
-        ("Uncertainty", bullets(&diagnosis.uncertainty), 300),
-    ] {
-        if !text.is_empty() {
-            reply.push_str(&format!("\n*{label}*\n{}", slack_text(&text, limit)));
-        }
+    let mut reply = header;
+    for section in crate::updates::diagnosis_sections(&diagnosis) {
+        let limit = match section.title.as_str() {
+            "Recommended remedy (not executed)" => 900,
+            "Uncertainty" => 300,
+            _ => 500,
+        };
+        reply.push_str(&format!(
+            "\n*{}*\n{}",
+            section.title,
+            slack_text(&section.text, limit)
+        ));
     }
-    let remedy = if diagnosis.recommendations.is_empty() {
-        "No specific remedy recommended.".into()
-    } else {
-        bullets(&diagnosis.recommendations)
-    };
-    reply.push_str(&format!(
-        "\n*Recommended remedy (not executed)*\n{}\nRecommendations only. Recovery still requires healthy observations.\nFull results: `casper investigations` (use the ID above).",
-        slack_text(&remedy, 900)
-    ));
+    reply.push_str(
+        "\nRecommendations only. Recovery still requires healthy observations.\nFull results: `casper investigations` (use the ID above)."
+    );
     clipped(reply)
 }
 
@@ -731,10 +752,14 @@ async fn notify_once(config: &Config, client: &reqwest::Client, api: &str) -> Re
             .incident_id
             .clone()
             .or_else(|| event.details["id"].as_str().map(|id| format!("shell:{id}")));
-        let opens_thread = matches!(
+        let mut opens_thread = matches!(
             event.event_type.as_str(),
             "incident.detected" | "shell.requested"
         );
+        // An incident-associated command stays in the incident's thread.
+        if event.event_type == "shell.requested" && event.incident_id.is_some() {
+            opens_thread = false;
+        }
         let thread = if opens_thread {
             None
         } else {
@@ -760,6 +785,14 @@ async fn notify_once(config: &Config, client: &reqwest::Client, api: &str) -> Re
         match &event.source {
             EventSource::Activity(row) => cursor = cursor.max(*row),
             EventSource::Job(id) => jobs.push(id.clone()),
+        }
+        if matches!(
+            event.event_type.as_str(),
+            "investigation.completed" | "investigation.failed"
+        ) && matches!(event.source, EventSource::Activity(_))
+            && let Some(id) = event.details["investigation_id"].as_str()
+        {
+            jobs.push(id.to_owned());
         }
     }
     store.mark_slack_delivered(cursor, &jobs)?;
@@ -793,10 +826,14 @@ async fn converse(
     let ai = config.ai.clone();
     let reply = {
         let mut store = Store::open(&path)?;
+        let incident = thread_ts.and_then(|ts|store.conn.query_row(
+            "SELECT incident_id FROM slack_threads WHERE thread_ts=?1 AND incident_id NOT LIKE 'shell:%'",
+            [ts],|r|r.get::<_,String>(0)).ok());
         let mut view = StoreView {
             store: &mut store,
             ai: ai.as_ref(),
             config,
+            incident,
         };
         dispatch(text, user, &mut view)
     };
@@ -949,6 +986,12 @@ mod tests {
         let job = store
             .enqueue_investigation("why is load high", None, &ai)
             .unwrap();
+        let queued = store.claim_slack_events().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].event_type, "investigation.queued");
+        if let EventSource::Activity(row) = queued[0].source {
+            store.mark_slack_delivered(row, &[]).unwrap();
+        }
         store
             .conn
             .execute(

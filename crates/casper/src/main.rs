@@ -94,6 +94,9 @@ enum Command {
     /// Request an approval-gated shell command (requires shell.enabled).
     /// The approval binds to this exact command line.
     Run {
+        /// Associate this command's audit trail with an existing incident.
+        #[arg(long)]
+        incident: Option<String>,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -410,13 +413,18 @@ fn main() -> Result<()> {
                 output(&store.webhooks(limit as usize)?, cli.json)?;
             }
         }
-        Command::Run { command } => {
+        Command::Run { command, incident } => {
             if !config.shell.enabled {
                 bail!("shell execution is not enabled in the configuration");
             }
             let mut store = Store::open(&config.storage.path)?;
             let command = command.join(" ");
-            let id = store.create_shell_request("cli", &command, &config)?;
+            let id = store.create_shell_request_for_incident(
+                "cli",
+                &command,
+                &config,
+                incident.as_deref(),
+            )?;
             output(
                 &serde_json::json!({"id":id,"status":"pending","command":command}),
                 cli.json,

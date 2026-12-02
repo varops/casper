@@ -31,10 +31,11 @@ never in the config file itself.
 
 ## What it does
 
-- **Notifications.** The same curated transitions the webhook queue selects
+- **Notifications.** Curated operational transitions
   (incidents detected/reopened/resolved, service and container restarts) are
   posted to the channel. A detected incident opens a thread; its resolution
   and reopenings arrive as replies in that thread. When AI is configured,
+  queued and started investigations announce their progress, then
   completed investigations post the analysis and recommended remedy in the
   incident's thread, with observed facts, possible causes and confidence,
   and uncertainty kept separate. Remedies are recommendations, not executed
@@ -42,6 +43,10 @@ never in the config file itself.
   investigations report that analysis is unavailable, without inventing a
   remedy. Terminal investigations are announced once. Internal bookkeeping
   activity never leaves the host.
+  The internal [dashboard incident timeline](dashboard.md) uses the same
+  persisted lifecycle updates and diagnosis sections. Associated approved
+  commands announce approval, execution, and outcome in the incident thread;
+  command completion is never a claim of verified recovery.
 - **Conversations** (with `app_token`). Authorized users (Slack user IDs in
   `authorized_users`) can mention or message the bot:
 
@@ -60,6 +65,8 @@ never in the config file itself.
 
   `run` requires [shell execution](shell.md) to be enabled. Requests post
   to the channel and thread; outcomes arrive as threaded replies.
+  Inside an incident thread, `run` automatically associates the command
+  with that incident instead of opening a separate command thread.
 
   Replies are posted in the message thread. Users outside
   `authorized_users` are ignored entirely (no reply, no error). `investigate`

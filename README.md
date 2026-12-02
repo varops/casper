@@ -137,8 +137,9 @@ clients on the same host. See [local MCP](docs/mcp.md).
 
 ## Status dashboard
 
-Enable the optional `dashboard` section for a minimal read-only status page
-on loopback: vitals, incidents, and recent activity, plus JSON endpoints.
+Enable the optional `dashboard` section for an internal, read-only status page
+on loopback. Bundled Oat styling, real observation history, charts, and linked
+incident timelines show the same agent updates sent to Slack.
 See [status dashboard](docs/dashboard.md).
 
 ## Investigation

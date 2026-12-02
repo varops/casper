@@ -175,8 +175,15 @@ fn serves_status_page_and_json_only_with_a_token() {
         "incident banner",
     );
     let (_, page) = request(port, "GET", "/", Some(TOKEN));
-    assert!(page.contains("<code>memory</code>"));
-    assert!(page.contains("incident.detected"));
+    let (_, body) = request(port, "GET", "/api/incidents", Some(TOKEN));
+    let incidents: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let id = incidents[0]["id"].as_str().unwrap();
+    assert!(page.contains(&format!("href=\"/incidents/{id}\"")));
+    let (status, detail) = request(port, "GET", &format!("/incidents/{id}"), Some(TOKEN));
+    assert_eq!(status, 200);
+    assert!(detail.contains("incident.detected"));
+    assert!(detail.contains("Agent timeline"));
+    assert!(detail.contains("memory"));
 }
 
 #[test]

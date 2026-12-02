@@ -11,3 +11,7 @@ LICENSE-MIT.
 
 Third-party components compiled into the casper binary are listed in
 THIRD_PARTY_NOTICES.md.
+
+The dashboard includes Oat CSS, Copyright (c) 2026 Kailash Nadh,
+licensed under the MIT License. Its license text is reproduced in
+THIRD_PARTY_NOTICES.md.

@@ -37,7 +37,8 @@ shell:
   start/restart/reload-style remediation verbs. This is a heuristic
   deny-list; the approval requirement is the real control.
 - **Audit.** Every step (`shell.requested`, `shell.approved`,
-  `shell.rejected`, `shell.completed`, `shell.failed`, `shell.timeout`)
+  `shell.rejected`, `shell.started`, `shell.completed`, `shell.failed`,
+  `shell.timeout`, `shell.expired`)
   lands in the activity log with identities, and the full record —
   command, decider, timestamps, exit code, captured output — persists in
   the `shell_requests` table.
@@ -46,6 +47,7 @@ shell:
 
 ```sh
 casper run uptime                 # → req_… (pending)
+casper run --incident inc_ID systemctl restart worker.service
 casper approvals                  # open requests
 casper approvals --all            # full audit trail
 casper approve req_…              # executes once, shortly
@@ -58,6 +60,10 @@ Authorized users get the same flow in chat: `run <command>` creates a
 request and posts it to the channel (opening a thread), `approve <id>` /
 `reject <id>` decide it, `requests` lists open ones, and the outcome
 arrives as a threaded reply. Unauthorized users are ignored as always.
+When `run` is sent inside an incident's Slack thread, the request and all
+execution updates stay in that incident's thread and appear on its
+[dashboard timeline](dashboard.md). The CLI's `--incident` flag provides
+the same association; the incident must already exist.
 
 ## Failure semantics
 
@@ -65,6 +71,8 @@ After a daemon restart, `running` requests are never blindly replayed:
 they were claimed and their outcome is unknown, so they stay in `running`
 in the audit trail. New work requires new approvals. Execution failure or
 timeout stops there, is reported, and never retries by itself.
+Successful execution reports the command and exit code. It does not claim
+the incident is fixed; recovery still requires observed healthy samples.
 
 ## Validation
 
