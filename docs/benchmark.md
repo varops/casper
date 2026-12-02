@@ -50,7 +50,7 @@ production readiness or general AI diagnosis accuracy.
 | Expired or modified proposal execution: zero | Expiry and single-use claim guards (`shell.rs` tests) | Met |
 | Verified recovery before closure: 100% | Recovery requires consecutive healthy observations; gaps and resets never close incidents (`store.rs` tests, all VM harnesses) | Met |
 | State recovery after restart: 100% | Crash restart, upgrade, migration, and SIGKILL stress coverage | Met |
-| False critical notifications during healthy 24-hour test: zero | Zero incidents and zero webhook deliveries observed through 2026-12-01 18:47 UTC. The daemon was restarted at 12:12 UTC to enable the dashboard; an uninterrupted 24-hour interval completes no earlier than 2026-12-02 12:12 UTC | Not yet established |
+| False critical notifications during healthy 24-hour test: zero | Uninterrupted run from 2026-12-01 12:12:42 UTC to 2026-12-02 12:18:57 UTC on an Ubuntu VM (30-second interval, CPU/memory 90%, disk/inodes 85%, services, journal, and network monitors on): zero restarts, zero incidents, zero webhook deliveries, no daemon errors in the journal, 12.7 MiB RSS at the end. The only history entries are hourly inventory bookkeeping, which never notifies | Met |
 
 ## Reproduce the checks
 
