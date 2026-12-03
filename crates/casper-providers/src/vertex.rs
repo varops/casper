@@ -145,7 +145,7 @@ impl GoogleAuth {
                 let pem = text("private_key").ok_or(format!("{source}: no private_key"))?;
                 let der =
                     pem_to_der(&pem).ok_or(format!("{source}: private_key is not a PEM key"))?;
-                ring::signature::RsaKeyPair::from_pkcs8(&der)
+                aws_lc_rs::signature::RsaKeyPair::from_pkcs8(&der)
                     .map_err(|_| format!("{source}: private_key is not a PKCS#8 RSA key"))?;
                 (
                     Kind::ServiceAccount {
@@ -194,7 +194,7 @@ impl GoogleAuth {
         let der = STANDARD
             .decode(key.expose())
             .map_err(|_| "the service-account key could not be read".to_string())?;
-        let pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
+        let pair = aws_lc_rs::signature::RsaKeyPair::from_pkcs8(&der)
             .map_err(|_| "the service-account key is not a PKCS#8 RSA key".to_string())?;
         let iat = now();
         let header = URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "typ": "JWT"}).to_string());
@@ -209,10 +209,10 @@ impl GoogleAuth {
             .to_string(),
         );
         let message = format!("{header}.{claims}");
-        let mut signature = vec![0u8; pair.public().modulus_len()];
+        let mut signature = vec![0u8; pair.public_modulus_len()];
         pair.sign(
-            &ring::signature::RSA_PKCS1_SHA256,
-            &ring::rand::SystemRandom::new(),
+            &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+            &aws_lc_rs::rand::SystemRandom::new(),
             message.as_bytes(),
             &mut signature,
         )

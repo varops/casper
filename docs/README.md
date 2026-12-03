@@ -22,6 +22,7 @@ evidence. Unattended operation never executes remediation.
 | [Slack](slack.md) | Bot-token notifications, incident threads, and optional authorized conversations |
 | [Webhooks](webhooks.md) | Event schema, HMAC verification, retries, and queue operations |
 | [Status dashboard](dashboard.md) | Loopback status page, SSH forwarding, and read-only JSON endpoints |
+| [Transport security](transport-security.md) | Post-quantum TLS key exchange, certificate trust, ML-DSA private CAs, and SSH |
 | [Local MCP](mcp.md) | Stdio tools for clients reading retained state on the same host |
 | [Approval-gated shell](shell.md) | Explicit command approval, expiry, execution limits, and auditing |
 | [Validation report](benchmark.md) | Scenario coverage, measured results, and validation limits |

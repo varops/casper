@@ -16,7 +16,9 @@
 //! doctor` says what went wrong).
 //!
 //! Use [`builder`] (or [`builder_with`]) wherever a `reqwest::Client` is
-//! built, instead of `reqwest::Client::builder()`.
+//! built, instead of `reqwest::Client::builder()`. A client built any other
+//! way needs [`crypto_provider`] called first: reqwest is built without a
+//! TLS provider of its own, so the post-quantum one is the only one there is.
 
 #![forbid(unsafe_code)]
 
@@ -88,6 +90,31 @@ pub fn ca_bundle() -> Option<PathBuf> {
     CONFIGURED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The TLS implementation every client uses: AWS-LC, offering the
+/// `X25519MLKEM768` post-quantum hybrid key exchange first (servers without
+/// it fall back to X25519, P-256 or P-384). The first call installs it as
+/// the process default, which reqwest and the websocket client both use.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    // Losing a race to another thread installing the same provider is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    rustls::crypto::CryptoProvider::get_default()
+        .expect("a crypto provider was just installed")
+        .clone()
+}
+
+/// The TLS key exchange groups offered, most preferred first (for
+/// `casper doctor`).
+pub fn key_exchange_groups() -> Vec<String> {
+    crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| format!("{:?}", group.name()))
+        .collect()
+}
+
 /// A client builder trusting the bundled roots, the system store,
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR` and the configured `ca_bundle`.
 pub fn builder() -> reqwest::ClientBuilder {
@@ -97,7 +124,8 @@ pub fn builder() -> reqwest::ClientBuilder {
 /// [`builder`], also trusting the PEM file at `extra` (a custom provider's
 /// own `ca_bundle`).
 pub fn builder_with(extra: Option<&Path>) -> reqwest::ClientBuilder {
-    // The bundled roots stay on (reqwest's default with `rustls-tls`).
+    crypto_provider();
+    // The bundled roots stay on (reqwest's default with webpki roots).
     let mut builder = reqwest::Client::builder();
     for der in added_roots(extra) {
         if let Ok(cert) = reqwest::Certificate::from_der(der.as_ref()) {
@@ -110,6 +138,7 @@ pub fn builder_with(extra: Option<&Path>) -> reqwest::ClientBuilder {
 /// The same trust for a TLS connection made without reqwest (websockets):
 /// the bundled roots and every root [`builder`] adds.
 pub fn root_store() -> rustls::RootCertStore {
+    crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Each was checked to be a usable root when it was read.
@@ -180,7 +209,7 @@ pub fn report() -> Report {
 }
 
 /// How many roots are bundled in the binary (Mozilla's list, which
-/// reqwest's `rustls-tls` builds in).
+/// reqwest's webpki roots build in).
 fn webpki_count() -> usize {
     webpki_roots::TLS_SERVER_ROOTS.len()
 }

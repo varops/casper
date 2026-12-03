@@ -16,8 +16,11 @@ They keep the MIT License; its full text is in `LICENSE-MIT`.
 ## Compiled into the binary
 
 - **SQLite** (bundled through `rusqlite` / `libsqlite3-sys`): public domain.
-- **ring**'s C and assembly code (from BoringSSL): ISC and Apache-2.0, as
-  marked in each file of the `ring` crate.
+- **AWS-LC** (through `aws-lc-rs` / `aws-lc-sys`), the TLS cryptography,
+  including the ML-KEM post-quantum key exchange: a fork of BoringSSL and
+  OpenSSL under Apache-2.0 OR ISC, with code derived from BoringSSL under
+  ISC or Apache-2.0, from OpenSSL under Apache-2.0, and smaller parts under
+  MIT and BSD-3-Clause, as marked in each file and in the crate's `LICENSE`.
 - **Mozilla's root certificates** (through `webpki-roots`):
   CDLA-Permissive-2.0.
 - **Unicode data** (through the `icu_*` crates used for URL handling):
@@ -85,6 +88,8 @@ a crate is missing or a license has not been reviewed for the binary.
 | `anyhow` | MIT OR Apache-2.0 |
 | `async-trait` | MIT OR Apache-2.0 |
 | `atomic-waker` | Apache-2.0 OR MIT |
+| `aws-lc-rs` | ISC AND (Apache-2.0 OR ISC) |
+| `aws-lc-sys` | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | `base64` | MIT OR Apache-2.0 |
 | `bitflags` | MIT OR Apache-2.0 |
 | `block-buffer` | MIT OR Apache-2.0 |
@@ -170,7 +175,6 @@ a crate is missing or a license has not been reviewed for the binary.
 | `regex-automata` | MIT OR Apache-2.0 |
 | `regex-syntax` | MIT OR Apache-2.0 |
 | `reqwest` | MIT OR Apache-2.0 |
-| `ring` | Apache-2.0 AND ISC |
 | `rusqlite` | MIT |
 | `rustix` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `rustls` | Apache-2.0 OR ISC OR MIT |

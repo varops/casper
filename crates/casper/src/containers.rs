@@ -201,6 +201,7 @@ pub fn collect(config: &Docker) -> Result<Batch> {
             .as_deref()
             .context("Docker disabled")?,
     )?;
+    casper_net::crypto_provider();
     let mut poll = Poll {
         client: Client::builder()
             .no_proxy()

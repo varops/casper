@@ -695,6 +695,7 @@ fn session(config: &Config, stop: tokio::sync::watch::Receiver<bool>) -> Result<
 }
 
 fn client(timeout: Duration) -> Result<reqwest::Client> {
+    casper_net::crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)

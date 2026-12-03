@@ -57,7 +57,7 @@ async fn serve() -> std::net::SocketAddr {
             .expect("server certificate");
     let key = PrivateKeyDer::from_pem_slice(SERVER_KEY.as_bytes()).expect("server key");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("protocols")
@@ -141,7 +141,7 @@ async fn a_private_ca_is_trusted_only_once_its_bundle_is() {
 
     // A websocket-style connection with that store reaches the server.
     let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

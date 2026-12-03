@@ -382,7 +382,8 @@ fn main() -> Result<()> {
                     "unprivileged":!rustix::process::getuid().is_root(),
                     "ai_configured":config.ai.is_some(),
                     "execution_enabled":config.shell.enabled,
-                    "public_listener":false
+                    "public_listener":false,
+                    "tls_key_exchange":casper_net::key_exchange_groups()
                 }),
                 cli.json,
             )?;

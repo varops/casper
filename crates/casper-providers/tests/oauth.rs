@@ -229,7 +229,7 @@ async fn codex_browser_login_through_the_loopback_callback() {
     let state = &params["state"];
 
     // A redirect from another attempt is refused and does not finish.
-    let http = reqwest::Client::new();
+    let http = casper_net::client();
     let wrong = http
         .get(format!("{redirect}?code=pkce-code&state=nope"))
         .send()

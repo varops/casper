@@ -136,6 +136,7 @@ fn run(check: &DependencyCheck, client: &Client, timeout: Duration) -> Status {
 
 pub fn collect(config: &Dependencies) -> Vec<Status> {
     let timeout = crate::config::duration(&config.timeout).unwrap_or(Duration::from_secs(3));
+    casper_net::crypto_provider();
     let Ok(client) = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

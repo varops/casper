@@ -9,6 +9,7 @@ description = "The friendly ghost in the machine: a resident SRE agent for Linux
 [dependencies]
 casper-core = { workspace = true }
 casper-providers = { workspace = true }
+casper-net = { workspace = true }
 tokio = { workspace = true }
 url = "2"
 anyhow = "1"
@@ -16,7 +17,7 @@ chrono = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots-no-provider"] }
 sha2 = "0.11"
 hmac = "0.13"
 futures-util = { workspace = true }

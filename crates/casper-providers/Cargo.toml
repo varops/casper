@@ -13,9 +13,9 @@ futures-util = { workspace = true }
 getrandom = "0.4"
 hmac = "0.13"
 casper-core = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
 casper-net = { workspace = true }
-ring = "0.17"
+aws-lc-rs = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"

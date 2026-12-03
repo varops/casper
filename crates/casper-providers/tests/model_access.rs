@@ -479,7 +479,7 @@ async fn an_openrouter_key_is_minted_through_pkce() {
     let params: HashMap<String, String> = auth.query_pairs().into_owned().collect();
     assert_eq!(params["code_challenge_method"], "S256");
     assert_eq!(params["callback_url"], redirect);
-    let client = reqwest::Client::new();
+    let client = casper_net::client();
     // Another path on the loopback port is not the callback.
     let port_base = redirect.rsplit_once("/callback/").unwrap().0.to_string();
     let wrong = client

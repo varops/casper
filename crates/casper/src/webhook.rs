@@ -328,6 +328,7 @@ fn cycle(path: &std::path::Path, webhook: &Webhook) -> Result<Option<i64>> {
         return store.next_pending_at();
     }
     let timeout = duration(&webhook.timeout)?;
+    casper_net::crypto_provider();
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
