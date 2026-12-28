@@ -139,8 +139,17 @@ clients on the same host. See [local MCP](docs/mcp.md).
 
 Enable the optional `dashboard` section for an internal, read-only status page
 on loopback. Bundled Oat styling, real observation history, charts, and linked
-incident timelines show the same agent updates sent to Slack.
+incident timelines show the same agent updates sent to Slack. Settings choose
+a light, dark or system theme, the refresh interval and the clock format for
+each browser, with no JavaScript.
 See [status dashboard](docs/dashboard.md).
+
+<p align="center">
+  <img src="docs/images/dashboard-themes.webp" width="720" alt="The Casper status overview, split diagonally between the light and dark themes">
+</p>
+<p align="center">
+  <img src="docs/images/dashboard-incident-settings.webp" width="100%" alt="An incident's agent timeline in the dark theme beside the settings page in the light theme">
+</p>
 
 ## Investigation
 
