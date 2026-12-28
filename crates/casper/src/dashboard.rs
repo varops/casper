@@ -1,5 +1,6 @@
 //! Internal read-only status page and evidence-backed incident timelines.
 //! Oat CSS is bundled locally; no JavaScript, CDN, logs, or mutation routes.
+//! Viewer display preferences live only in a browser cookie.
 use crate::{
     collect::Sample,
     config::{Config, duration},
@@ -39,6 +40,143 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+const PREFS_COOKIE: &str = "casper_prefs";
+const PREFS_MAX_AGE: u32 = 365 * 24 * 60 * 60;
+/// Overview reload intervals in seconds; 0 turns auto-refresh off.
+const REFRESH_OPTIONS: [(u32, &str); 4] = [(0, "Off"), (30, "30s"), (60, "1 min"), (300, "5 min")];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::System => ("System", "Match your device"),
+            Self::Light => ("Light", "Always light"),
+            Self::Dark => ("Dark", "Always dark"),
+        }
+    }
+}
+
+/// Per-browser display preferences. They live only in a cookie: the
+/// dashboard stays read-only and stores nothing about its viewers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prefs {
+    theme: Theme,
+    refresh: u32,
+    clock24: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            refresh: 30,
+            clock24: true,
+        }
+    }
+}
+
+impl Prefs {
+    /// `None` when the browser sent no preference cookie. Unknown or edited
+    /// fields fall back one by one, so a stale cookie never breaks a page.
+    fn from_cookie(header: Option<&str>) -> Option<Self> {
+        let value = header?.split(';').find_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            (name == PREFS_COOKIE).then_some(value)
+        })?;
+        let mut prefs = Self::default();
+        let mut fields = value.split('.');
+        for key in ["theme", "refresh", "clock"] {
+            prefs.apply(key, fields.next().unwrap_or(""));
+        }
+        Some(prefs)
+    }
+
+    fn cookie_value(self) -> String {
+        let clock = if self.clock24 { 24 } else { 12 };
+        format!("{}.{}.{clock}", self.theme.key(), self.refresh)
+    }
+
+    /// Returns whether `key` named a setting and `value` was valid for it.
+    fn apply(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "theme" => match Theme::ALL.into_iter().find(|t| t.key() == value) {
+                Some(theme) => self.theme = theme,
+                None => return false,
+            },
+            "refresh" => match value
+                .parse()
+                .ok()
+                .filter(|s| REFRESH_OPTIONS.iter().any(|(o, _)| o == s))
+            {
+                Some(seconds) => self.refresh = seconds,
+                None => return false,
+            },
+            "clock" => match value {
+                "24" => self.clock24 = true,
+                "12" => self.clock24 = false,
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn theme_attr(self) -> &'static str {
+        match self.theme {
+            Theme::System => "",
+            Theme::Light => " class=\"theme-light\"",
+            Theme::Dark => " class=\"theme-dark\"",
+        }
+    }
+
+    fn time_format(self, seconds: bool) -> &'static str {
+        match (self.clock24, seconds) {
+            (true, false) => "%H:%M",
+            (true, true) => "%H:%M:%S",
+            (false, false) => "%-I:%M %p",
+            (false, true) => "%-I:%M:%S %p",
+        }
+    }
+
+    fn refresh_label(self) -> &'static str {
+        REFRESH_OPTIONS
+            .iter()
+            .find(|(seconds, _)| *seconds == self.refresh)
+            .map_or("30s", |(_, label)| label)
+    }
+}
+
+fn query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    query.split('&').filter_map(|field| field.split_once('='))
+}
+
+/// Only dashboard pages are valid return targets, so a crafted settings link
+/// cannot become an open redirect or inject a header.
+fn return_path(value: Option<&str>) -> &str {
+    match value {
+        Some(path @ ("/" | "/settings")) => path,
+        Some(path) if path.strip_prefix("/incidents/").is_some_and(valid_id) => path,
+        _ => "/settings",
+    }
 }
 
 struct Snapshot {
@@ -109,22 +247,30 @@ fn collect(config: &Config) -> Snapshot {
     }
 }
 
-fn page(title: &str, content: &str, auto_refresh: bool) -> String {
+fn page(
+    title: &str,
+    content: &str,
+    prefs: Prefs,
+    current: &str,
+    refresh: u32,
+    control: &str,
+) -> String {
     format!(
         include_str!("../assets/page.html"),
         title = escape(title),
         content = content,
-        refresh_meta = if auto_refresh {
-            "<meta http-equiv=refresh content=30>"
+        theme_attr = prefs.theme_attr(),
+        back = escape(current),
+        refresh_meta = if refresh > 0 {
+            format!("<meta http-equiv=refresh content={refresh}>")
         } else {
-            ""
+            String::new()
         },
-        refresh_control = if auto_refresh {
-            "refreshes every 30s · <a href=\"?refresh=off\">Pause refresh</a>"
-        } else {
-            "<a href=\"\">Refresh now</a> · <a href=\"/\">Live status</a>"
-        },
-        generated = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+        refresh_control = control,
+        generated = timestamp(
+            chrono::Utc::now().timestamp(),
+            &format!("%Y-%m-%d {} UTC", prefs.time_format(true))
+        )
     )
 }
 
@@ -150,7 +296,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn incident_card(incident: &Incident) -> String {
+fn incident_card(incident: &Incident, prefs: Prefs) -> String {
     let (variant, status) = if incident.status == "resolved" {
         ("success", "Resolved")
     } else {
@@ -172,7 +318,10 @@ fn incident_card(incident: &Incident) -> String {
         },
         metric = escape(&incident.metric),
         summary = escape(&incident.summary),
-        time = timestamp(incident.updated_at, "%b %d, %H:%M UTC"),
+        time = timestamp(
+            incident.updated_at,
+            &format!("%b %d, {} UTC", prefs.time_format(false))
+        ),
         severity = escape(&incident.severity)
     )
 }
@@ -185,6 +334,7 @@ fn history_bars(
     threshold: f64,
     interval: i64,
     now: i64,
+    prefs: Prefs,
 ) -> String {
     let start = now - 86400;
     let mut slots: [std::collections::BTreeSet<i64>; 48] =
@@ -211,7 +361,10 @@ fn history_bars(
             } else {
                 ("secondary", "No or partial observation coverage")
             };
-            let time = timestamp(start + index as i64 * 1800, "%b %d %H:%M UTC");
+            let time = timestamp(
+                start + index as i64 * 1800,
+                &format!("%b %d {} UTC", prefs.time_format(false)),
+            );
             format!("<span class=\"bar {class}\" title=\"{time}: {label}\"></span>")
         })
         .collect::<String>();
@@ -271,7 +424,118 @@ fn chart(samples: &[Sample], metric: &str, now: i64) -> String {
     )
 }
 
-fn render_html(config: &Config, auto_refresh: bool) -> String {
+const CHECK_ICON: &str = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12.5l4.5 4.5L19 7.5\"/></svg>";
+
+fn mini_page(scheme: &str) -> String {
+    let bars = (0..14)
+        .map(|i| {
+            if i == 6 {
+                "<i class=\"down\"></i>"
+            } else {
+                "<i></i>"
+            }
+        })
+        .collect::<String>();
+    format!(
+        "<span class=\"mini {scheme}\"><span class=\"mini-head\"><i></i><b></b></span>\
+         <span class=\"mini-card\"><b></b><span class=\"mini-bars\">{bars}</span></span></span>"
+    )
+}
+
+fn choices<T: Copy + PartialEq>(
+    label: &str,
+    key: &str,
+    options: &[(T, &str)],
+    current: T,
+    value: impl Fn(T) -> String,
+) -> String {
+    let links = options
+        .iter()
+        .map(|(option, text)| {
+            format!(
+                "<a href=\"/settings?{key}={}\"{}>{text}</a>",
+                value(*option),
+                if *option == current {
+                    " aria-current=\"true\""
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect::<String>();
+    format!("<nav class=\"segmented\" aria-label=\"{label}\">{links}</nav>")
+}
+
+fn render_settings(prefs: Prefs, saved: bool, stored: bool) -> String {
+    let themes = Theme::ALL
+        .into_iter()
+        .map(|theme| {
+            let (label, hint) = theme.label();
+            let selected = theme == prefs.theme;
+            let preview = match theme {
+                Theme::System => format!("{}{}", mini_page("light"), mini_page("dark")),
+                Theme::Light => mini_page("light"),
+                Theme::Dark => mini_page("dark"),
+            };
+            format!(
+                "<li><a class=\"theme-option\" href=\"/settings?theme={key}\"{current}>\
+                 <span class=\"theme-preview {key}\" aria-hidden=\"true\">{preview}</span>\
+                 <span class=\"theme-option-label\"><span><strong>{label}</strong><small>{hint}</small></span>{check}</span></a></li>",
+                key = theme.key(),
+                current = if selected { " aria-current=\"true\"" } else { "" },
+                check = if selected {
+                    format!("<span class=\"check\">{CHECK_ICON}</span>")
+                } else {
+                    String::new()
+                },
+            )
+        })
+        .collect::<String>();
+    let clock = choices(
+        "Clock",
+        "clock",
+        &[(true, "24-hour"), (false, "12-hour")],
+        prefs.clock24,
+        |h24| if h24 { "24".into() } else { "12".into() },
+    );
+    let refresh = choices(
+        "Auto-refresh",
+        "refresh",
+        &REFRESH_OPTIONS,
+        prefs.refresh,
+        |s| s.to_string(),
+    );
+    let example = timestamp(
+        chrono::Utc::now().timestamp(),
+        &format!("%b %d, {} UTC", prefs.time_format(false)),
+    );
+    let status = match (saved, stored) {
+        (true, true) => "<p class=\"success\" role=\"status\">Saved in this browser.</p>",
+        (true, false) => {
+            "<p class=\"warning\" role=\"status\">This browser did not keep the preference. Allow cookies for this dashboard to save settings.</p>"
+        }
+        _ => "<p role=\"status\"></p>",
+    };
+    let reset = if prefs == Prefs::default() {
+        "<span class=\"reset-link\" aria-disabled=\"true\">Reset to defaults</span>"
+    } else {
+        "<a class=\"reset-link\" href=\"/settings?reset=1\">Reset to defaults</a>"
+    };
+    format!(
+        "<div class=\"overview-header\"><p class=\"eyebrow\">Preferences</p><h1 class=\"page-title\">Settings</h1>\
+         <p class=\"subtitle\">How this status page looks and behaves in this browser. Nothing here changes what other people see.</p></div>\
+         <div class=\"section-heading\"><h2>Appearance</h2><small>Applies right away</small></div>\
+         <section class=\"card settings-card\" aria-label=\"Appearance\"><div class=\"setting-block\"><h3>Theme</h3>\
+         <p>System follows your operating system and switches with it.</p><ul class=\"theme-options\" aria-label=\"Theme\">{themes}</ul></div></section>\
+         <div class=\"section-heading\"><h2>Time and refresh</h2><small>Times are always shown in UTC</small></div>\
+         <section class=\"card settings-card\" aria-label=\"Time and refresh\">\
+         <div class=\"setting-row\"><div><h3>Clock</h3><p>Now: {example}</p></div>{clock}</div>\
+         <div class=\"setting-row\"><div><h3>Auto-refresh</h3><p>How often the overview reloads while it stays open. Incident pages never reload on their own.</p></div>{refresh}</div></section>\
+         <div class=\"settings-actions\">{status}{reset}</div>"
+    )
+}
+
+fn render_html(config: &Config, auto_refresh: bool, prefs: Prefs) -> String {
     let snap = collect(config);
     let now = chrono::Utc::now().timestamp();
     let active = snap
@@ -374,6 +638,7 @@ fn render_html(config: &Config, auto_refresh: bool) -> String {
                 .unwrap_or(100.0),
             interval,
             now,
+            prefs,
         );
         components.push_str(&format!("<div class=\"component\"><div class=\"component-heading\"><strong>{label}</strong><span class=\"{class}\">{status}</span></div>{bars}</div>"));
     }
@@ -447,7 +712,7 @@ fn render_html(config: &Config, auto_refresh: bool) -> String {
         .incidents
         .iter()
         .filter(|i| i.status != "resolved")
-        .map(incident_card)
+        .map(|incident| incident_card(incident, prefs))
         .collect::<String>();
     let incident_html = if incident_html.is_empty() {
         "<p class=\"empty-state\">No active incidents.</p>".into()
@@ -462,7 +727,7 @@ fn render_html(config: &Config, auto_refresh: bool) -> String {
             past.push_str(&format!("<h3 class=\"history-date\">{day}</h3>"));
             last_day = day;
         }
-        past.push_str(&incident_card(incident));
+        past.push_str(&incident_card(incident, prefs));
     }
     if past.is_empty() {
         past = "<p class=\"empty-state\">No incidents on record in resolved history.</p>".into();
@@ -476,7 +741,33 @@ fn render_html(config: &Config, auto_refresh: bool) -> String {
          <section id=\"history\"><div class=\"section-heading\"><h2>Past incidents</h2><small>Retained incident history</small></div>{past}</section>",
         host = escape(&snap.host)
     );
-    page(&format!("{} status", snap.host), &content, auto_refresh)
+    let (refresh, control) = if !auto_refresh {
+        (
+            0,
+            "<a href=\"\">Refresh now</a> · <a href=\"/\">Live status</a>".to_string(),
+        )
+    } else if prefs.refresh == 0 {
+        (
+            0,
+            "auto-refresh off · <a href=\"\">Refresh now</a>".to_string(),
+        )
+    } else {
+        (
+            prefs.refresh,
+            format!(
+                "refreshes every {} · <a href=\"?refresh=off\">Pause refresh</a>",
+                prefs.refresh_label()
+            ),
+        )
+    };
+    page(
+        &format!("{} status", snap.host),
+        &content,
+        prefs,
+        "/",
+        refresh,
+        &control,
+    )
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -548,7 +839,7 @@ fn incident_detail(
     }))
 }
 
-fn render_incident(detail: &IncidentDetail) -> String {
+fn render_incident(detail: &IncidentDetail, prefs: Prefs) -> String {
     let incident = &detail.incident;
     let status = if incident.status == "resolved" {
         "Resolved"
@@ -560,6 +851,7 @@ fn render_incident(detail: &IncidentDetail) -> String {
     } else {
         "danger"
     };
+    let moment = format!("%b %d, {} UTC", prefs.time_format(false));
     let mut timeline = String::new();
     for entry in &detail.entries {
         let sections = entry
@@ -585,7 +877,7 @@ fn render_incident(detail: &IncidentDetail) -> String {
             variant=entry.update.variant,
             iso=timestamp(entry.activity.timestamp,"%Y-%m-%dT%H:%M:%SZ"),
             day=timestamp(entry.activity.timestamp,"%b %d, %Y"),
-            time=timestamp(entry.activity.timestamp,"%H:%M:%S UTC"),
+            time=timestamp(entry.activity.timestamp,&format!("{} UTC", prefs.time_format(true))),
             title=escape(&entry.update.title), summary=escape(&bounded(&entry.update.summary,2000)), event=escape(&entry.activity.event)
         ));
     }
@@ -613,11 +905,18 @@ fn render_incident(detail: &IncidentDetail) -> String {
         summary = escape(&incident.summary),
         severity = escape(&incident.severity),
         id = escape(&incident.id),
-        detected = timestamp(incident.detected_at, "%b %d, %H:%M UTC"),
-        updated = timestamp(incident.updated_at, "%b %d, %H:%M UTC"),
+        detected = timestamp(incident.detected_at, &moment),
+        updated = timestamp(incident.updated_at, &moment),
         reopens = incident.reopen_count
     );
-    page(&format!("Incident {}", incident.metric), &content, false)
+    page(
+        &format!("Incident {}", incident.metric),
+        &content,
+        prefs,
+        &format!("/incidents/{}", incident.id),
+        0,
+        "<a href=\"\">Refresh now</a> · <a href=\"/\">Live status</a>",
+    )
 }
 
 fn json(config: &Config, what: &str) -> Result<String> {
@@ -640,6 +939,8 @@ struct Request {
     method: String,
     path: String,
     authorization: Option<String>,
+    cookie: Option<String>,
+    query: String,
     before: Option<i64>,
     auto_refresh: bool,
 }
@@ -672,6 +973,7 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
         anyhow::bail!("malformed request line");
     };
     let mut authorization = None;
+    let mut cookie: Option<String> = None;
     let mut total = request_line.len();
     loop {
         let mut line = String::new();
@@ -695,6 +997,14 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
             .or_else(|| line.strip_prefix("authorization:"))
         {
             authorization = Some(value.trim().to_string());
+        } else if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("cookie")
+        {
+            let value = value.trim();
+            cookie = Some(match cookie {
+                Some(earlier) => format!("{earlier}; {value}"),
+                None => value.to_string(),
+            });
         }
     }
     let before = path.split_once('?').and_then(|(_, query)| {
@@ -708,11 +1018,18 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>> {
     let auto_refresh = !path
         .split_once('?')
         .is_some_and(|(_, query)| query.split('&').any(|field| field == "refresh=off"));
+    let query = path
+        .split('#')
+        .next()
+        .and_then(|path| path.split_once('?'))
+        .map_or(String::new(), |(_, query)| query.to_string());
     let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
     Ok(Some(Request {
         method: method.to_string(),
         path,
         authorization,
+        cookie,
+        query,
         before,
         auto_refresh,
     }))
@@ -726,9 +1043,22 @@ fn respond(
     body: &str,
     head: bool,
 ) {
+    respond_with(stream, status, label, content_type, "", body, head);
+}
+
+/// `extra` holds complete header lines, each ending in CRLF.
+fn respond_with(
+    stream: &mut TcpStream,
+    status: u16,
+    label: &str,
+    content_type: &str,
+    extra: &str,
+    body: &str,
+    head: bool,
+) {
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} {label}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+        "HTTP/1.1 {status} {label}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n{extra}\
          cache-control: private, no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n\
          x-robots-tag: noindex, nofollow, noarchive\r\n\
          content-security-policy: default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
@@ -784,12 +1114,62 @@ fn handle(mut stream: TcpStream, config: &Config) {
         );
         return;
     }
+    let stored = Prefs::from_cookie(request.cookie.as_deref());
+    let mut prefs = stored.unwrap_or_default();
+    if request.path == "/settings" {
+        let (mut changed, mut back) = (false, None);
+        for (key, value) in query_pairs(&request.query) {
+            match key {
+                "back" => back = Some(value),
+                "reset" => {
+                    prefs = Prefs::default();
+                    changed = true;
+                }
+                _ => changed |= prefs.apply(key, value),
+            }
+        }
+        if changed {
+            let location = match back {
+                Some(back) => return_path(Some(back)),
+                None => "/settings?saved=1",
+            };
+            let headers = format!(
+                "location: {location}\r\nset-cookie: {PREFS_COOKIE}={}; Path=/; Max-Age={PREFS_MAX_AGE}; SameSite=Lax; HttpOnly\r\n",
+                prefs.cookie_value()
+            );
+            respond_with(
+                &mut stream,
+                303,
+                "See Other",
+                "text/plain",
+                &headers,
+                "",
+                head,
+            );
+            return;
+        }
+    }
     let result: Result<(u16, &str, String)> = match request.path.as_str() {
         "/" => Ok((
             200,
             "text/html; charset=utf-8",
-            render_html(config, request.auto_refresh),
+            render_html(config, request.auto_refresh, prefs),
         )),
+        "/settings" => {
+            let saved = query_pairs(&request.query).any(|(key, _)| key == "saved");
+            Ok((
+                200,
+                "text/html; charset=utf-8",
+                page(
+                    "Settings",
+                    &render_settings(prefs, saved, stored.is_some()),
+                    prefs,
+                    "/settings",
+                    0,
+                    "<a href=\"/\">Live status</a>",
+                ),
+            ))
+        }
         "/assets/oat.min.css" => Ok((200, "text/css; charset=utf-8", OAT_CSS.into())),
         "/assets/status.css" => Ok((200, "text/css; charset=utf-8", STATUS_CSS.into())),
         "/api/status" | "/api/incidents" | "/api/activity" => {
@@ -821,7 +1201,7 @@ fn handle(mut stream: TcpStream, config: &Config) {
                             });
                             Ok((200,"application/json",serde_json::to_string(&value)?))
                         }
-                        Some(detail) => Ok((200,"text/html; charset=utf-8",render_incident(&detail))),
+                        Some(detail) => Ok((200,"text/html; charset=utf-8",render_incident(&detail, prefs))),
                         None => Ok((404,"text/plain","incident not found\n".into())),
                     }
                 })
@@ -944,7 +1324,7 @@ mod tests {
         let (_dir, config, mut store) = setup();
         let now = chrono::Utc::now().timestamp();
         store.record(&sample(now - 1000, 10.0), &config).unwrap();
-        let html = render_html(&config, true);
+        let html = render_html(&config, true, Prefs::default());
         assert!(html.contains("Monitoring data is stale"), "{html}");
         assert!(!html.contains("<h2>All systems operational"));
         let mut latest = sample(now, 10.0);
@@ -952,23 +1332,28 @@ mod tests {
             .warnings
             .push("Missing configured coverage <script>".into());
         store.record(&latest, &config).unwrap();
-        let html = render_html(&config, true);
+        let html = render_html(&config, true, Prefs::default());
         assert!(html.contains("Monitoring coverage incomplete"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
         store.record(&sample(now + 1, 10.0), &config).unwrap();
-        assert!(render_html(&config, true).contains("Monitoring data is stale"));
+        assert!(render_html(&config, true, Prefs::default()).contains("Monitoring data is stale"));
     }
 
     #[test]
     fn history_and_charts_do_not_invent_uptime_or_bridge_gaps() {
         let now = 86400;
-        assert!(!history_bars(&[], "memory", 90.0, 30, now).contains("bar success"));
+        assert!(
+            !history_bars(&[], "memory", 90.0, 30, now, Prefs::default()).contains("bar success")
+        );
         let duplicated = vec![sample(0, 10.0); 60];
-        assert!(!history_bars(&duplicated, "memory", 90.0, 30, now).contains("bar success"));
+        assert!(
+            !history_bars(&duplicated, "memory", 90.0, 30, now, Prefs::default())
+                .contains("bar success")
+        );
         let coverage = (0..60).map(|i| sample(i * 30, 10.0)).collect::<Vec<_>>();
         assert_eq!(
-            history_bars(&coverage, "memory", 90.0, 30, now)
+            history_bars(&coverage, "memory", 90.0, 30, now, Prefs::default())
                 .matches("bar success")
                 .count(),
             1
@@ -1051,7 +1436,7 @@ mod tests {
         }
         let detail = incident_detail(&config, &id, None).unwrap().unwrap();
         assert_eq!(detail.entries.len(), 2);
-        let html = render_incident(&detail);
+        let html = render_incident(&detail, Prefs::default());
         assert!(html.contains("Incident detected"));
         assert!(html.contains("Recommended remedy (not executed)"));
         assert!(html.contains("Inspect the worker"));
@@ -1094,15 +1479,28 @@ mod tests {
     }
 
     fn http(config: &Config, method: &str, path: &str, auth: bool) -> String {
+        if auth {
+            http_with(config, method, path, "")
+        } else {
+            send(config, method, path, "")
+        }
+    }
+
+    /// An authenticated request with extra header lines, each ending in CRLF.
+    fn http_with(config: &Config, method: &str, path: &str, extra: &str) -> String {
+        send(
+            config,
+            method,
+            path,
+            &format!("Authorization: Bearer test-dashboard-token\r\n{extra}"),
+        )
+    }
+
+    fn send(config: &Config, method: &str, path: &str, header: &str) -> String {
         let mut stream = TcpStream::connect(&config.dashboard.listen).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let header = if auth {
-            "Authorization: Bearer test-dashboard-token\r\n"
-        } else {
-            ""
-        };
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{header}\r\n"
@@ -1170,6 +1568,139 @@ mod tests {
     }
 
     #[test]
+    fn preferences_parse_defensively_and_round_trip() {
+        assert_eq!(Prefs::from_cookie(None), None);
+        assert_eq!(Prefs::from_cookie(Some("session=abc")), None);
+        let prefs = Prefs {
+            theme: Theme::Dark,
+            refresh: 300,
+            clock24: false,
+        };
+        let header = format!("session=abc; {PREFS_COOKIE}={}", prefs.cookie_value());
+        assert_eq!(Prefs::from_cookie(Some(&header)), Some(prefs));
+        // Edited or stale fields fall back one by one.
+        assert_eq!(
+            Prefs::from_cookie(Some("casper_prefs=neon.7.<b>")),
+            Some(Prefs::default())
+        );
+        assert_eq!(
+            Prefs::from_cookie(Some("casper_prefs=light")),
+            Some(Prefs {
+                theme: Theme::Light,
+                ..Prefs::default()
+            })
+        );
+        let mut unchanged = Prefs::default();
+        assert!(!unchanged.apply("refresh", "45"));
+        assert!(!unchanged.apply("theme", "Dark"));
+        assert!(!unchanged.apply("admin", "1"));
+        assert_eq!(unchanged, Prefs::default());
+    }
+
+    #[test]
+    fn settings_return_only_to_dashboard_pages() {
+        assert_eq!(return_path(Some("/")), "/");
+        assert_eq!(return_path(Some("/settings")), "/settings");
+        assert_eq!(return_path(Some("/incidents/inc_1")), "/incidents/inc_1");
+        for bad in [
+            "//evil.example",
+            "https://evil.example",
+            "/incidents/../etc",
+            "/api/status",
+            "/\r\nset-cookie:x",
+            "",
+        ] {
+            assert_eq!(return_path(Some(bad)), "/settings", "{bad:?}");
+        }
+        assert_eq!(return_path(None), "/settings");
+    }
+
+    #[test]
+    fn preferences_shape_theme_refresh_and_clock() {
+        let (_dir, config, _store) = setup();
+        let html = render_html(&config, true, Prefs::default());
+        assert!(html.contains("<html lang=\"en\">"));
+        assert!(html.contains("content=30>"));
+        let off = Prefs {
+            theme: Theme::Dark,
+            refresh: 0,
+            clock24: false,
+        };
+        let html = render_html(&config, true, off);
+        assert!(html.contains("<html lang=\"en\" class=\"theme-dark\">"));
+        assert!(!html.contains("http-equiv=refresh"));
+        assert!(html.contains("auto-refresh off"));
+        assert!(html.contains("M UTC"), "12-hour footer time");
+        let slow = Prefs {
+            refresh: 300,
+            ..Prefs::default()
+        };
+        let html = render_html(&config, true, slow);
+        assert!(html.contains("content=300>") && html.contains("every 5 min"));
+        // A one-off pause still wins over the saved interval.
+        assert!(!render_html(&config, false, slow).contains("http-equiv=refresh"));
+        let settings = render_settings(off, false, true);
+        assert!(settings.contains("href=\"/settings?theme=dark\" aria-current=\"true\""));
+        assert!(settings.contains("href=\"/settings?refresh=0\" aria-current=\"true\""));
+        assert!(settings.contains("href=\"/settings?clock=12\" aria-current=\"true\""));
+        assert!(settings.contains("href=\"/settings?reset=1\""));
+        assert!(render_settings(Prefs::default(), false, false).contains("aria-disabled"));
+    }
+
+    #[test]
+    fn settings_save_a_cookie_and_redirect_without_scripts() {
+        let (_dir, mut config, _store) = setup();
+        config.dashboard.listen = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        config.dashboard.token = Some("test-dashboard-token".into());
+        let _worker = Worker::start(&config).unwrap();
+        let unauthenticated = http(&config, "GET", "/settings?theme=dark", false);
+        assert!(unauthenticated.starts_with("HTTP/1.1 401"));
+        assert!(!unauthenticated.contains("set-cookie"));
+        let settings = http(&config, "GET", "/settings", true);
+        assert!(settings.starts_with("HTTP/1.1 200"), "{settings}");
+        assert!(settings.contains("<h1 class=\"page-title\">Settings</h1>"));
+        assert!(!settings.contains("<script"));
+        assert!(!settings.contains("http-equiv=refresh"));
+        let saved = http(&config, "GET", "/settings?theme=dark&refresh=60", true);
+        assert!(saved.starts_with("HTTP/1.1 303 See Other"), "{saved}");
+        assert!(saved.contains("location: /settings?saved=1\r\n"));
+        assert!(saved.contains(
+            "set-cookie: casper_prefs=dark.60.24; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly\r\n"
+        ));
+        let back = http(
+            &config,
+            "GET",
+            "/settings?theme=light&back=/incidents/inc_1",
+            true,
+        );
+        assert!(back.contains("location: /incidents/inc_1\r\n"));
+        let evil = http(
+            &config,
+            "GET",
+            "/settings?theme=light&back=//evil.example",
+            true,
+        );
+        assert!(evil.contains("location: /settings\r\n"));
+        let cookie = "Cookie: casper_prefs=dark.60.12\r\n";
+        let overview = http_with(&config, "GET", "/", cookie);
+        assert!(overview.contains("<html lang=\"en\" class=\"theme-dark\">"));
+        assert!(overview.contains("content=60>"));
+        assert!(overview.contains("back=/\""));
+        assert!(
+            http_with(&config, "GET", "/settings?saved=1", cookie)
+                .contains("Saved in this browser")
+        );
+        assert!(
+            http(&config, "GET", "/settings?saved=1", true).contains("did not keep the preference")
+        );
+        assert!(http(&config, "POST", "/settings?theme=dark", true).starts_with("HTTP/1.1 405"));
+    }
+
+    #[test]
     fn token_comparison_is_exact_and_constant_time() {
         assert!(token_ok(
             "correct-horse-token",
@@ -1200,7 +1731,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.storage.path = dir.path().join("state");
-        let html = render_html(&config, true);
+        let html = render_html(&config, true, Prefs::default());
         assert!(html.contains("No monitoring data yet"));
         assert!(html.contains("http-equiv=refresh"));
         assert!(!html.contains("<script"));

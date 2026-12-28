@@ -6,9 +6,34 @@ CDN, or public control plane. Desktop and mobile layouts show a health
 banner, monitored components, actual observation history, CPU and memory
 charts, vitals, and active and past incidents.
 
-The overview refreshes every 30 seconds. **Pause refresh** stops it
-(`/?refresh=off`). Incident details never refresh automatically, so the page
-does not interrupt reading; **Refresh now** fetches new updates.
+The overview refreshes every 30 seconds by default. **Pause refresh** stops it
+for that visit (`/?refresh=off`). Incident details never refresh
+automatically, so the page does not interrupt reading; **Refresh now**
+fetches new updates.
+
+## Settings
+
+**Settings** (`/settings`) holds display preferences for the browser you
+use. Changing one affects nobody else:
+
+| Setting | Options | Default |
+| --- | --- | --- |
+| Theme | System, Light, Dark | System |
+| Auto-refresh | Off, 30s, 1 min, 5 min (overview only) | 30s |
+| Clock | 24-hour, 12-hour (always UTC) | 24-hour |
+
+The sun and moon button in the header switches between light and dark from
+any page. System follows the operating system through CSS, so it also switches
+when the operating system does.
+
+Each option is a plain link such as `/settings?theme=dark`. The dashboard
+answers with a `303` redirect and a `casper_prefs` cookie
+(`Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`); no JavaScript is
+involved. Unknown or edited cookie values fall back to the defaults field by
+field. The optional `back` parameter only returns to `/`, `/settings` or an
+incident page, so it cannot redirect elsewhere. If the browser refuses the
+cookie, the settings page says so instead of reporting it saved. The cookie
+has no `Secure` flag because the dashboard serves plain HTTP on loopback.
 
 ## Configuration
 
@@ -39,6 +64,7 @@ browser setup. Keep the dashboard private, not exposed as a public status page.
 | --- | --- |
 | `GET /` | HTML status overview, charts, history, and incident links |
 | `GET /incidents/<id>` | Incident details and chronological agent timeline |
+| `GET /settings` | Display preferences; option links set the preference cookie |
 | `GET /api/status` | JSON: `healthy`, host, active incident count, latest sample |
 | `GET /api/incidents` | JSON: incident list as shown by `casper incidents` |
 | `GET /api/incidents/<id>` | Incident summary, semantic updates, and `older_before` cursor |
@@ -47,7 +73,8 @@ browser setup. Keep the dashboard private, not exposed as a public status page.
 
 The dashboard is strictly read-only. Only `GET` and `HEAD` are answered;
 everything else is refused. It exposes no raw log bodies, full tool evidence,
-or mutation. Incident timelines include best-effort redacted AI diagnoses,
+or mutation; the preference cookie is the only thing it writes, and only to
+the viewer's browser. Incident timelines include best-effort redacted AI diagnoses,
 which may contain sensitive observations; restrict access accordingly.
 Responses are private/no-store, noindex, and protected by a restrictive
 Content Security Policy. Requests are bounded
@@ -92,7 +119,7 @@ History still follows configured retention limits.
 ## Validation
 
 Tests cover authentication including assets and details, true HEAD behavior,
-escaping, stale and incomplete health, missing history, chart gaps,
+settings cookies and redirect targets, escaping, stale and incomplete health, missing history, chart gaps,
 chronological pagination, and command completion versus verified recovery.
 Linux CLI tests drive the real daemon; a mock AI and Slack integration checks
 that stored timeline sections and incident-thread updates agree in both Slack
