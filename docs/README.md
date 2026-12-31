@@ -1,6 +1,6 @@
 # Casper documentation
 
-Casper by VarOps is a resident Linux SRE agent. Deterministic monitoring runs
+Casper by VarOps is a resident SRE agent for Linux, with basic macOS support. Deterministic monitoring runs
 without AI; configured providers investigate incidents with bounded, read-only
 evidence. Unattended operation never executes remediation.
 
@@ -22,6 +22,7 @@ evidence. Unattended operation never executes remediation.
 | [Slack](slack.md) | Bot-token notifications, incident threads, and optional authorized conversations |
 | [Webhooks](webhooks.md) | Event schema, HMAC verification, retries, and queue operations |
 | [Status dashboard](dashboard.md) | Loopback status page, SSH forwarding, and read-only JSON endpoints |
+| [Embedding](embedding.md) | Running Casper as a child of another program, on Linux and macOS |
 | [Transport security](transport-security.md) | Post-quantum TLS key exchange, certificate trust, ML-DSA private CAs, and SSH |
 | [Local MCP](mcp.md) | Stdio tools for clients reading retained state on the same host |
 | [Approval-gated shell](shell.md) | Explicit command approval, expiry, execution limits, and auditing |

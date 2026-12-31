@@ -931,6 +931,7 @@ mod tests {
         Sample {
             timestamp,
             metrics: BTreeMap::from([("memory".into(), value)]),
+            capacity: crate::collect::Capacity::default(),
             warnings: vec![],
             services: None,
             boot_id: None,

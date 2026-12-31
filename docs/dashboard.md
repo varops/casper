@@ -65,7 +65,8 @@ browser setup. Keep the dashboard private, not exposed as a public status page.
 | `GET /` | HTML status overview, charts, history, and incident links |
 | `GET /incidents/<id>` | Incident details and chronological agent timeline |
 | `GET /settings` | Display preferences; option links set the preference cookie |
-| `GET /api/status` | JSON: `healthy`, host, active incident count, latest sample |
+| `GET /api/status` | JSON: `healthy`, host, active incident count, latest sample with memory and disk sizes in bytes |
+| `GET /api/history` | JSON: five-minute peaks of the last 24 hours per metric, `null` where evidence is missing |
 | `GET /api/incidents` | JSON: incident list as shown by `casper incidents` |
 | `GET /api/incidents/<id>` | Incident summary, semantic updates, and `older_before` cursor |
 | `GET /api/activity` | JSON: last ten significant transitions |

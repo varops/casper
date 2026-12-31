@@ -438,6 +438,7 @@ mod tests {
         let sample = crate::collect::Sample {
             timestamp: chrono::Utc::now().timestamp(),
             metrics: [("memory".to_string(), 50.0)].into_iter().collect(),
+            capacity: crate::collect::Capacity::default(),
             warnings: Vec::new(),
             services: None,
             boot_id: None,

@@ -360,6 +360,7 @@ impl Store {
         let compact = Sample {
             timestamp: sample.timestamp,
             metrics: sample.metrics.clone(),
+            capacity: sample.capacity.clone(),
             warnings: sample.warnings.clone(),
             services: None,
             boot_id: sample.boot_id.clone(),
@@ -1867,6 +1868,7 @@ mod tests {
             metrics: value
                 .map(|v| [("memory".into(), v)].into())
                 .unwrap_or_default(),
+            capacity: crate::collect::Capacity::default(),
             warnings: vec![],
             services: None,
             boot_id: None,

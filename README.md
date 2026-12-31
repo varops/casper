@@ -6,7 +6,8 @@
 
 **The friendly ghost in the machine. Install an SRE, not another monitoring tool.**
 
-Casper is a standalone resident SRE agent for Linux. Monitoring is deterministic;
+Casper is a standalone resident SRE agent for Linux servers, with basic macOS
+support. Monitoring is deterministic;
 AI investigates significant events. Healthy operation is quiet.
 
 Casper lives on the host, learns what is running, and retains the evidence needed
@@ -66,6 +67,11 @@ cargo run -p casper -- --config config.example.yaml --state ./state status
 cargo run -p casper -- --config config.example.yaml --state ./state incidents --json
 ```
 
+On macOS the same commands watch CPU, memory, disk, dependencies, and Docker.
+Services, the journal, and network state need Linux and are switched off there.
+There is no macOS installer yet. See [embedding](docs/embedding.md) to run Casper
+inside another program.
+
 Use the same identity, configuration, and state directory for every command.
 Remove `--once` to keep monitoring. Missing collector permissions appear as
 coverage warnings, not healthy results.
@@ -95,10 +101,9 @@ docker build -t casper .
 docker run --rm --cap-drop=ALL --security-opt=no-new-privileges casper start --once
 ```
 
-Native runtime targets are Linux ARM64 and x86-64. Docker tests use the engine's
+Native runtime targets are Linux and macOS, on ARM64 and x86-64. Docker tests use the engine's
 architecture. Containers cannot validate host systemd, host disappearance, or
 the host's full resource view.
-The native `start` command requires Linux; other CLI and unit checks run on macOS.
 See [operational collectors](docs/operational-collectors.md) for journal access,
 collection limits, redaction caveats, and the disposable-VM validation harness.
 

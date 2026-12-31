@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 env:
@@ -25,30 +26,75 @@ jobs:
       - name: Tests
         run: cargo test -p casper -p casper-providers
 
+  macos:
+    name: Lint and tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy -p casper --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test -p casper
+
   release-builds:
-    name: Release build (${{ matrix.arch }})
+    name: Release build (${{ matrix.os }}-${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - os: linux
+            arch: amd64
             runner: ubuntu-latest
-          - arch: arm64
+            target: x86_64-unknown-linux-gnu
+          - os: linux
+            arch: arm64
             runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos
+            arch: arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos
+            arch: amd64
+            runner: macos-latest
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build -p casper --release
+        run: cargo build --locked -p casper --release --target ${{ matrix.target }}
       - name: Checksums
         run: |
           mkdir dist
-          cp target/release/casper "dist/casper-linux-${{ matrix.arch }}"
-          (cd dist && shasum -a 256 "casper-linux-${{ matrix.arch }}" > "casper-linux-${{ matrix.arch }}.sha256")
+          cp "target/${{ matrix.target }}/release/casper" "dist/casper-${{ matrix.os }}-${{ matrix.arch }}"
+          (cd dist && shasum -a 256 "casper-${{ matrix.os }}-${{ matrix.arch }}" > "casper-${{ matrix.os }}-${{ matrix.arch }}.sha256")
       - uses: actions/upload-artifact@v4
         with:
-          name: casper-linux-${{ matrix.arch }}
+          name: casper-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/
           retention-days: 30
+
+  release:
+    name: Publish the tagged version
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, macos, release-builds]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: casper-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/* LICENSE LICENSE-MIT NOTICE THIRD_PARTY_NOTICES.md
