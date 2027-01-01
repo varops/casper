@@ -2,6 +2,11 @@
 
 Notable changes to Casper. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2027-01-01
+
+- The Linux programs run on glibc 2.31 and newer, such as Debian 11 and 12 and
+  Ubuntu 20.04 and 22.04. Those of 0.1.0 needed glibc 2.39 and did not start there.
+
 ## [0.1.0] - 2027-01-01
 
 The first release of Casper, a resident SRE agent for Linux servers, with basic
@@ -54,3 +59,4 @@ macOS support. Monitoring is deterministic and needs no AI provider.
   It stops when its parent does, also after a crash.
 
 [0.1.0]: https://github.com/varops/casper/releases/tag/v0.1.0
+[0.1.1]: https://github.com/varops/casper/releases/tag/v0.1.1

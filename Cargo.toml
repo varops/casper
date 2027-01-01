@@ -7,7 +7,7 @@ default-members = ["crates/casper"]
 # -testkit, -state, -gateway, -cron, -tools) keep the MIT license in LICENSE-MIT. The `casper` package is
 # Apache-2.0 (see crates/casper/Cargo.toml and LICENSE).
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"

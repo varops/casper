@@ -228,14 +228,14 @@ dependencies = [
 
 [[package]]
 name = "casper-approval"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "casper-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "casper-approval",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "casper-cron"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "casper-core",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "casper-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "casper-core",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "casper-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "casper-testkit",
  "reqwest",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "casper-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "casper-state"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "casper-core",
@@ -340,11 +340,11 @@ dependencies = [
 
 [[package]]
 name = "casper-testkit"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "casper-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "casper-approval",
