@@ -1,6 +1,6 @@
 //! Read-only dashboard through the real daemon: loopback serving, optional
 //! bearer token, read-only method policy, and page/API content.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::Value;
 use std::{
     fs,
@@ -136,6 +136,21 @@ fn serves_status_page_and_json_only_with_a_token() {
     assert_eq!(status_json["healthy"], true);
     assert_eq!(status_json["active_incidents"], 0);
     assert!(status_json["sample"]["metrics"]["memory"].is_number());
+    let capacity = &status_json["sample"]["capacity"];
+    for size in ["memory", "disk"] {
+        let total = capacity[format!("{size}_total_bytes")].as_u64().unwrap();
+        let available = capacity[format!("{size}_available_bytes")]
+            .as_u64()
+            .unwrap();
+        assert!(total > 0 && available <= total, "{capacity}");
+    }
+    let (status, body) = request(port, "GET", "/api/history", Some(TOKEN));
+    assert_eq!(status, 200);
+    let history: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(history["bucket_seconds"], 300);
+    let memory = history["peaks"]["memory"].as_array().unwrap();
+    assert_eq!(memory.len(), 288);
+    assert!(memory[0].is_null() && memory.iter().any(Value::is_number));
     let (status, body) = request(port, "GET", "/api/incidents", Some(TOKEN));
     assert_eq!(status, 200);
     assert_eq!(
@@ -201,4 +216,35 @@ fn loopback_default_serves_without_a_token() {
     // HEAD is a read; other methods are not.
     assert_eq!(request(port, "HEAD", "/", None).0, 200);
     assert_eq!(request(port, "DELETE", "/api/status", None).0, 405);
+}
+
+#[test]
+fn embedded_daemon_stops_when_its_parent_goes_away() {
+    let dir = tempfile::tempdir().unwrap();
+    config(dir.path(), free_port(), false);
+    let mut daemon = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_casper"))
+            .arg("--config")
+            .arg(dir.path().join("config.yaml"))
+            .arg("--state")
+            .arg(dir.path().join("state"))
+            .args(["start", "--stop-on-stdin-close"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert!(daemon.0.try_wait().unwrap().is_none());
+    drop(daemon.0.stdin.take());
+    let start = Instant::now();
+    loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "still running");
+        thread::sleep(Duration::from_millis(100));
+    }
 }

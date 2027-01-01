@@ -1280,6 +1280,7 @@ mod tests {
         let mut sample = crate::collect::Sample {
             timestamp: now(),
             metrics: Default::default(),
+            capacity: crate::collect::Capacity::default(),
             warnings: vec![],
             services: None,
             network: None,

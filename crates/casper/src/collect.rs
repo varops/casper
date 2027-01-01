@@ -31,10 +31,22 @@ pub struct Inventory {
     pub containers: Option<Vec<crate::containers::Container>>,
 }
 
+/// Sizes behind the memory and disk percentages. Absent when unreadable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Capacity {
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    /// The filesystem mounted at `/`.
+    pub disk_total_bytes: Option<u64>,
+    pub disk_available_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
     pub timestamp: i64,
     pub metrics: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub capacity: Capacity,
     pub warnings: Vec<String>,
     #[serde(default)]
     pub services: Option<Vec<crate::operational::Service>>,
@@ -55,6 +67,16 @@ pub fn read_bounded(path: &Path) -> Result<String> {
         bail!("diagnostic file exceeds 128 KiB");
     }
     Ok(data)
+}
+
+/// Changes with every restart of the host.
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::macos::sysctl_text(c"kern.bootsessionuuid");
+    #[cfg(not(target_os = "macos"))]
+    read_bounded(Path::new("/proc/sys/kernel/random/boot_id"))
+        .ok()
+        .map(|s| s.trim().to_owned())
 }
 
 fn memory(text: &str) -> Option<(u64, u64)> {
@@ -92,28 +114,106 @@ fn cpu(text: &str) -> Option<(u64, u64)> {
 }
 
 pub struct Collector {
-    proc_root: PathBuf,
+    /// `None` reads the macOS kernel instead of a Linux `/proc`.
+    proc_root: Option<PathBuf>,
     previous_cpu: Option<(u64, u64)>,
 }
 
 impl Default for Collector {
     fn default() -> Self {
-        Self::new("/proc")
+        Self {
+            proc_root: (!cfg!(target_os = "macos")).then(|| "/proc".into()),
+            previous_cpu: None,
+        }
     }
 }
 
 impl Collector {
     pub fn new(proc_root: impl Into<PathBuf>) -> Self {
         Self {
-            proc_root: proc_root.into(),
+            proc_root: Some(proc_root.into()),
             previous_cpu: None,
         }
     }
 
+    fn cpu(&self) -> Option<(u64, u64)> {
+        match &self.proc_root {
+            Some(root) => read_bounded(&root.join("stat")).ok().and_then(|s| cpu(&s)),
+            #[cfg(target_os = "macos")]
+            None => crate::macos::cpu(),
+            #[cfg(not(target_os = "macos"))]
+            None => None,
+        }
+    }
+
+    /// Total and available bytes.
+    fn memory(&self) -> Option<(u64, u64)> {
+        match &self.proc_root {
+            Some(root) => {
+                let (total, available) = memory(&read_bounded(&root.join("meminfo")).ok()?)?;
+                Some((total.checked_mul(1024)?, available.checked_mul(1024)?))
+            }
+            #[cfg(target_os = "macos")]
+            None => crate::macos::memory(),
+            #[cfg(not(target_os = "macos"))]
+            None => None,
+        }
+    }
+
     pub fn discover(&self, max_processes: usize) -> Result<Inventory> {
-        let stat =
-            read_bounded(&self.proc_root.join("stat")).context("Linux /proc is unavailable")?;
-        let hostname = read_bounded(&self.proc_root.join("sys/kernel/hostname"))
+        match &self.proc_root {
+            Some(root) => self.discover_proc(root, max_processes),
+            #[cfg(target_os = "macos")]
+            None => Ok(self.discover_macos(max_processes)),
+            #[cfg(not(target_os = "macos"))]
+            None => bail!("no host readings on this platform"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn discover_macos(&self, max_processes: usize) -> Inventory {
+        use crate::macos;
+        let mut processes: Vec<Process> = macos::processes()
+            .into_iter()
+            .map(|(pid, name)| Process {
+                pid,
+                name: name.trim().chars().take(64).collect(),
+            })
+            .collect();
+        processes.sort_by_key(|p| p.pid);
+        let truncated = processes.len() > max_processes;
+        processes.truncate(max_processes);
+        let version = macos::sysctl_text(c"kern.osproductversion");
+        Inventory {
+            hostname: macos::sysctl_text(c"kern.hostname")
+                .unwrap_or_else(|| "unknown".into())
+                .chars()
+                .take(255)
+                .collect(),
+            os: [
+                ("NAME", Some("macOS".to_owned())),
+                ("ID", Some("macos".to_owned())),
+                ("VERSION", version.clone()),
+                ("VERSION_ID", version),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+            .collect(),
+            architecture: std::env::consts::ARCH.into(),
+            logical_cpus: macos::logical_cpus(),
+            memory_bytes: self.memory().map(|(total, _)| total),
+            processes,
+            processes_truncated: truncated,
+            scope: "host-wide; filesystem readings refer to the APFS container of /".into(),
+            services: None,
+            network: None,
+            containers: None,
+        }
+    }
+
+    fn discover_proc(&self, proc_root: &Path, max_processes: usize) -> Result<Inventory> {
+        let stat = read_bounded(&proc_root.join("stat")).context("Linux /proc is unavailable")?;
+        let hostname = read_bounded(&proc_root.join("sys/kernel/hostname"))
             .unwrap_or_else(|_| "unknown".into())
             .trim()
             .chars()
@@ -131,7 +231,7 @@ impl Collector {
             .collect();
         let mut processes = Vec::new();
         let mut truncated = false;
-        for entry in fs::read_dir(&self.proc_root)? {
+        for entry in fs::read_dir(proc_root)? {
             let entry = entry?;
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
@@ -148,10 +248,7 @@ impl Collector {
             }
         }
         processes.sort_by_key(|p| p.pid);
-        let memory_bytes = read_bounded(&self.proc_root.join("meminfo"))
-            .ok()
-            .and_then(|s| memory(&s))
-            .and_then(|(total, _)| total.checked_mul(1024));
+        let memory_bytes = self.memory().map(|(total, _)| total);
         Ok(Inventory {
             hostname,
             os,
@@ -175,9 +272,8 @@ impl Collector {
     pub fn sample(&mut self, timestamp: i64) -> Sample {
         let mut metrics = BTreeMap::new();
         let mut warnings = Vec::new();
-        let current = read_bounded(&self.proc_root.join("stat"))
-            .ok()
-            .and_then(|s| cpu(&s));
+        let mut capacity = Capacity::default();
+        let current = self.cpu();
         if let (Some((total, idle)), Some((old_total, old_idle))) = (current, self.previous_cpu)
             && let (Some(delta), Some(idle_delta)) =
                 (total.checked_sub(old_total), idle.checked_sub(old_idle))
@@ -194,11 +290,10 @@ impl Collector {
             warnings
                 .push("CPU utilization unknown until valid counter deltas are available".into());
         }
-        match read_bounded(&self.proc_root.join("meminfo"))
-            .ok()
-            .and_then(|s| memory(&s))
-        {
+        match self.memory() {
             Some((total, available)) => {
+                capacity.memory_total_bytes = Some(total);
+                capacity.memory_available_bytes = Some(available);
                 metrics.insert(
                     "memory".into(),
                     100.0 * (total - available) as f64 / total as f64,
@@ -209,6 +304,8 @@ impl Collector {
         match rustix::fs::statvfs("/") {
             Ok(disk) => {
                 if disk.f_blocks > 0 && disk.f_bavail <= disk.f_blocks {
+                    capacity.disk_total_bytes = disk.f_blocks.checked_mul(disk.f_frsize);
+                    capacity.disk_available_bytes = disk.f_bavail.checked_mul(disk.f_frsize);
                     metrics.insert(
                         "disk".into(),
                         100.0 * (disk.f_blocks - disk.f_bavail) as f64 / disk.f_blocks as f64,
@@ -226,6 +323,7 @@ impl Collector {
         Sample {
             timestamp,
             metrics,
+            capacity,
             warnings,
             services: None,
             boot_id: None,
@@ -265,12 +363,17 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("stat"), "cpu 100 0 0 900 0 0 0 0").unwrap();
         let mut c = Collector::new(dir.path());
-        assert!(!c.sample(1).metrics.contains_key("cpu"));
+        let first = c.sample(1);
+        assert!(!first.metrics.contains_key("cpu"));
+        assert_eq!(first.capacity.memory_total_bytes, Some(1000 * 1024));
+        assert_eq!(first.capacity.memory_available_bytes, Some(250 * 1024));
         fs::write(dir.path().join("stat"), "cpu 150 0 0 950 0 0 0 0").unwrap();
         assert_eq!(c.sample(2).metrics["cpu"], 50.0);
         fs::write(dir.path().join("stat"), "cpu 1 0 0 9 0 0 0 0").unwrap();
         assert!(!c.sample(3).metrics.contains_key("cpu"));
         fs::remove_file(dir.path().join("meminfo")).unwrap();
-        assert!(!c.sample(4).metrics.contains_key("memory"));
+        let last = c.sample(4);
+        assert!(!last.metrics.contains_key("memory"));
+        assert_eq!(last.capacity.memory_total_bytes, None);
     }
 }

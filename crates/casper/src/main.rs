@@ -43,6 +43,10 @@ enum Command {
         once: bool,
         #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
         iterations: Option<u32>,
+        /// Stop when standard input closes. For a program that runs Casper as its
+        /// child, so Casper never outlives it.
+        #[arg(long)]
+        stop_on_stdin_close: bool,
     },
     Status,
     Health,
@@ -183,11 +187,24 @@ fn main() -> Result<()> {
         config.storage.path = path;
     }
     config.validate()?;
+    if cfg!(target_os = "macos") {
+        let skipped = config.disable_linux_collectors();
+        if !skipped.is_empty() && matches!(cli.command, Command::Start { .. }) {
+            eprintln!(
+                "Casper does not watch these on macOS: {}",
+                skipped.join(", ")
+            );
+        }
+    }
     let approve_action = matches!(cli.command, Command::Approve { .. });
     match cli.command {
-        Command::Start { once, iterations } => {
-            if !cfg!(target_os = "linux") {
-                bail!("monitoring requires Linux; use the Docker development image");
+        Command::Start {
+            once,
+            iterations,
+            stop_on_stdin_close,
+        } => {
+            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+                bail!("monitoring requires Linux or macOS");
             }
             let _lock = monitoring_lock(&config.storage.path)?;
             let mut store = Store::open(&config.storage.path)?;
@@ -232,6 +249,13 @@ fn main() -> Result<()> {
             };
             refresh_discovered(&mut store, &mut file_logs)?;
             let (stop, receiver) = mpsc::channel();
+            if stop_on_stdin_close {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                    let _ = stop.send(());
+                });
+            }
             ctrlc::set_handler(move || {
                 let _ = stop.send(());
             })?;
@@ -260,11 +284,7 @@ fn main() -> Result<()> {
                         ),
                     }
                 }
-                sample.boot_id = casper::collect::read_bounded(std::path::Path::new(
-                    "/proc/sys/kernel/random/boot_id",
-                ))
-                .ok()
-                .map(|s| s.trim().to_owned());
+                sample.boot_id = casper::collect::boot_id();
                 if config.network.enabled {
                     match casper::network::collect(
                         std::path::Path::new("/proc"),
@@ -376,7 +396,7 @@ fn main() -> Result<()> {
         Command::Doctor => {
             output(
                 &serde_json::json!({
-                    "platform_supported":cfg!(target_os="linux"),
+                    "platform_supported":cfg!(any(target_os="linux",target_os="macos")),
                     "proc_available":std::path::Path::new("/proc/stat").is_file(),
                     "state_exists":config.storage.path.join("casper.db").is_file(),
                     "unprivileged":!rustix::process::getuid().is_root(),

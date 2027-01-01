@@ -8,6 +8,8 @@ pub mod dependencies;
 pub mod dependency_discovery;
 pub mod investigation;
 pub mod log_discovery;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod mcp;
 pub mod network;
 pub mod operational;

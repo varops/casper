@@ -485,6 +485,25 @@ impl Config {
         Ok(config)
     }
 
+    /// Turns off the collectors that read systemd, the journal and `/proc`, so a
+    /// platform without them reports what it does watch instead of failing coverage.
+    /// Returns the names of those that were on.
+    pub fn disable_linux_collectors(&mut self) -> Vec<&'static str> {
+        [
+            ("services", &mut self.services.enabled),
+            ("journal", &mut self.journal.enabled),
+            ("network", &mut self.network.enabled),
+            ("dependencies.infer", &mut self.dependencies.infer),
+            (
+                "application_logs.discover",
+                &mut self.application_logs.discover,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| std::mem::take(enabled).then_some(name))
+        .collect()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let file = File::open(path).context("cannot open configuration")?;
         let mut text = String::new();

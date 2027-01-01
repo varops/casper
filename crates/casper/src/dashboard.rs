@@ -375,8 +375,8 @@ fn history_bars(
     )
 }
 
-/// Five-minute peaks retain spikes without drawing lines over evidence gaps.
-fn chart(samples: &[Sample], metric: &str, now: i64) -> String {
+/// Five-minute peaks over the last 24 hours, oldest first. `None` is a gap in the evidence.
+fn peaks(samples: &[Sample], metric: &str, now: i64) -> [Option<f64>; 288] {
     let start = now - 86400;
     let mut buckets: [Option<f64>; 288] = [None; 288];
     for sample in samples {
@@ -388,6 +388,12 @@ fn chart(samples: &[Sample], metric: &str, now: i64) -> String {
             buckets[index] = Some(buckets[index].map_or(*value, |old| old.max(*value)));
         }
     }
+    buckets
+}
+
+/// Five-minute peaks retain spikes without drawing lines over evidence gaps.
+fn chart(samples: &[Sample], metric: &str, now: i64) -> String {
+    let buckets = peaks(samples, metric, now);
     if buckets.iter().all(Option::is_none) {
         return "<p class=\"chart-empty\">No retained observations yet.</p>".into();
     }
@@ -919,6 +925,18 @@ fn render_incident(detail: &IncidentDetail, prefs: Prefs) -> String {
     )
 }
 
+fn history(config: &Config) -> Result<String> {
+    let now = chrono::Utc::now().timestamp();
+    let samples = Store::read_only(&config.storage.path)?.recent_samples(now - 86400, 10000)?;
+    let metrics = ["cpu", "memory", "disk", "inodes"]
+        .map(|metric| (metric.to_owned(), peaks(&samples, metric, now).to_vec()));
+    Ok(serde_json::to_string(&serde_json::json!({
+        "start": now - 86400,
+        "bucket_seconds": 300,
+        "peaks": std::collections::BTreeMap::from(metrics),
+    }))?)
+}
+
 fn json(config: &Config, what: &str) -> Result<String> {
     let snap = collect(config);
     let value = match what {
@@ -1176,6 +1194,7 @@ fn handle(mut stream: TcpStream, config: &Config) {
             json(config, request.path.trim_start_matches("/api/"))
                 .map(|body| (200, "application/json", body))
         }
+        "/api/history" => history(config).map(|body| (200, "application/json", body)),
         path => {
             let route = path
                 .strip_prefix("/incidents/")
@@ -1299,6 +1318,7 @@ mod tests {
                 ("disk".into(), 20.0),
                 ("inodes".into(), 5.0),
             ]),
+            capacity: crate::collect::Capacity::default(),
             warnings: vec![],
             services: None,
             boot_id: None,

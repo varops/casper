@@ -13,6 +13,7 @@ fn sample(at: i64, cpu: f64, memory: f64, disk: f64) -> Sample {
             ("disk".into(), disk),
             ("inodes".into(), 12.0),
         ]),
+        capacity: casper::collect::Capacity::default(),
         warnings: vec![],
         services: None,
         boot_id: None,

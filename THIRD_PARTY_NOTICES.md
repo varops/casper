@@ -27,9 +27,12 @@ They keep the MIT License; its full text is in `LICENSE-MIT`.
   Unicode-3.0.
 - **libyaml**, translated to Rust as `unsafe-libyaml`: MIT.
 - **The Rust standard library**: MIT OR Apache-2.0.
+- **Apple framework bindings**, in macOS builds only (`objc2`, `block2`,
+  `dispatch2`, `core-foundation`, `security-framework`): MIT, with some also
+  under Apache-2.0 or Zlib.
 
-Linux builds link dynamically against the host's C library (glibc), which is
-not shipped with Casper.
+Linux builds link dynamically against the host's C library (glibc), and macOS
+builds against the system libraries. Neither is shipped with Casper.
 
 ## Bundled dashboard assets
 
@@ -93,6 +96,7 @@ a crate is missing or a license has not been reviewed for the binary.
 | `base64` | MIT OR Apache-2.0 |
 | `bitflags` | MIT OR Apache-2.0 |
 | `block-buffer` | MIT OR Apache-2.0 |
+| `block2` | MIT |
 | `bytes` | MIT |
 | `cfg-if` | MIT OR Apache-2.0 |
 | `chrono` | MIT OR Apache-2.0 |
@@ -103,12 +107,15 @@ a crate is missing or a license has not been reviewed for the binary.
 | `cmov` | Apache-2.0 OR MIT |
 | `colorchoice` | MIT OR Apache-2.0 |
 | `const-oid` | Apache-2.0 OR MIT |
+| `core-foundation` | MIT OR Apache-2.0 |
+| `core-foundation-sys` | MIT OR Apache-2.0 |
 | `cpufeatures` | MIT OR Apache-2.0 |
 | `crypto-common` | MIT OR Apache-2.0 |
 | `ctrlc` | MIT/Apache-2.0 |
 | `ctutils` | Apache-2.0 OR MIT |
 | `data-encoding` | MIT |
 | `digest` | MIT OR Apache-2.0 |
+| `dispatch2` | Zlib OR Apache-2.0 OR MIT |
 | `displaydoc` | MIT OR Apache-2.0 |
 | `equivalent` | Apache-2.0 OR MIT |
 | `errno` | MIT OR Apache-2.0 |
@@ -160,6 +167,8 @@ a crate is missing or a license has not been reviewed for the binary.
 | `mio` | MIT |
 | `nix` | MIT |
 | `num-traits` | MIT OR Apache-2.0 |
+| `objc2` | MIT |
+| `objc2-encode` | MIT |
 | `once_cell` | MIT OR Apache-2.0 |
 | `openssl-probe` | MIT OR Apache-2.0 |
 | `percent-encoding` | MIT OR Apache-2.0 |
@@ -182,6 +191,8 @@ a crate is missing or a license has not been reviewed for the binary.
 | `rustls-pki-types` | MIT OR Apache-2.0 |
 | `rustls-webpki` | ISC |
 | `ryu` | Apache-2.0 OR BSL-1.0 |
+| `security-framework` | MIT OR Apache-2.0 |
+| `security-framework-sys` | MIT OR Apache-2.0 |
 | `serde` | MIT OR Apache-2.0 |
 | `serde_core` | MIT OR Apache-2.0 |
 | `serde_derive` | MIT OR Apache-2.0 |

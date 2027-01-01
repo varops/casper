@@ -14,7 +14,7 @@
 # Set CARGO_NET_OFFLINE=true to work from the local crate cache only.
 set -eu
 
-targets=${NOTICES_TARGETS:-"x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"}
+targets=${NOTICES_TARGETS:-"x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin"}
 mode=check
 case "${1:-}" in
     "") ;;
